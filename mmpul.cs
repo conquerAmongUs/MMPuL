@@ -4,6 +4,7 @@ using BepInEx.Unity.IL2CPP.Utils.Collections;
 using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
+using UnityEngine.AddressableAssets;
 using AmongUs.Data;
 using AmongUs.GameOptions;
 ﻿using AmongUs.InnerNet.GameDataMessages;
@@ -11,14 +12,18 @@ using System;
 using System.Collections.Generic;
 using System.Collections;
 using System.Linq;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Text;
 using Hazel;
 using InnerNet;
 using Il2CppInterop.Runtime.Injection;
 
 
-namespace MultiModeMod
+namespace MMPuL
 {
-    [BepInPlugin("MMPuL", "MMPuL", "1.10.0")]
+    [BepInPlugin("MMPuL", "MMPuL", "1.11.0")]
     public class MultiModePlugin : BasePlugin
     {
 		/*
@@ -37,11 +42,15 @@ namespace MultiModeMod
 			FFA,
 			CNR,
 			RoomRush,
+			Hitman,
 		}
         public static int GameModeTab = 1;
 		public static int SettingTab = 1;
+		public static string mmpulver = "1.11.0";
 		
         public static bool ShowMenu = true;
+		public static float alpha = 0.5f;
+		public static float nextSendTime = 0f;
 		public static IGameOptions SavedLobbyOptionsBackup = null;
 		public static bool NeedToResetLobby = false;
 		public static float ResetTimer = 0f;
@@ -50,9 +59,41 @@ namespace MultiModeMod
 		public static bool NoImpLadderDChance = false;
 		public static bool AllowColorCommand = false;
 		public static bool AllowColorFortegreen = false;
+		public static string ChatWinText = "";
+		public static bool disabledChatWinText = false;
+		public static string ImpsStr = "";
+		public static string CrewStr = "";
+		// Счётчик убийств (Классика, Мини-игры, ФФА, Хитман): PlayerId -> кол-во убийств за матч
+		public static Dictionary<byte, int> KillCounts = new Dictionary<byte, int>();
+		// Предатели Классики/Мини-игр: PlayerId -> строка "Имя (Роль)"; убийства добавляются при формировании итогов
+		public static List<KeyValuePair<byte, string>> ClassicImpLines = new List<KeyValuePair<byte, string>>();
+		public static string KillsSuffix(byte id)
+		{
+			KillCounts.TryGetValue(id, out int k);
+			return $"—килы:{k}";
+		}
+		public static bool flipSkeld;
 		
 		private static byte[] savedTasks = null;
 		private static bool SameTasks = false;
+		
+		public static bool hideDebug = false;
+		
+		public static string modifiedLobbyText = $"⚠⚠⚠ Лобби модифицированно модом MMPuL {mmpulver} by @hostmods (тг)";
+		public static string RulesTextClassic = "";
+		public static string RulesTextClassicHnS = "";
+		public static string RulesTextClassicSSParty = "";
+		public static string RulesTextClassicChaos = "";
+		public static string RulesTextMiniGameClone = "";
+		public static string RulesTextMiniGameSchool = "";
+		public static string RulesTextZombie = "";
+		public static string RulesTextHotPotato = "";
+		public static string RulesTextFreezeTag = "";
+		public static string RulesTextTraffic = "";
+		public static string RulesTextFFA = "";
+		public static string RulesTextCNR = "";
+		public static string RulesTextRoomRush = "";
+		public static string RulesTextHitman = "";
 		// classic
 		public static int impcount = 1;
 		public static bool MoreImpsMode = false;
@@ -88,6 +129,7 @@ namespace MultiModeMod
 		public static sbyte _savedImpostorId = -1;
 		public static float ZombieSpeedSetting = 1.0f; // Дефолтная скорость зомби
 		public static float ZombieVisionSetting = 0.25f; // Дефолтная скорость зомби
+		public static bool ZombieSpawnImmediately = false;
 
         private static bool _zombieGameActive = false;
         private static float _zombieTimer = 0f;
@@ -172,7 +214,40 @@ namespace MultiModeMod
 		
 		// zabeg
 		public static bool RoomRushActive = false;
-		public static float RoomRushTimer = 15f;
+		public static float RoomRushTimer = 20f;
+		
+		// хитман
+		public static Dictionary<byte, byte> hitmanTargets = new Dictionary<byte, byte>();
+		public static bool hitmanGameActive = false;
+		public static int hitmanMatchId = 0;
+
+		// Убирает игрока из цепочки целей: охотник на него получает его цель.
+		public static void HitmanRemovePlayer(byte removed)
+		{
+			byte hunter = 255;
+			foreach (var kv in hitmanTargets)
+			{
+				if (kv.Value == removed && kv.Key != removed) { hunter = kv.Key; break; }
+			}
+			bool hasNext = hitmanTargets.TryGetValue(removed, out byte next);
+			hitmanTargets.Remove(removed);
+			if (hunter == 255) return;
+			if (!hasNext || next == hunter)
+			{
+				hitmanTargets.Remove(hunter); // остался один — охотиться не на кого
+				return;
+			}
+			hitmanTargets[hunter] = next;
+			var newRed = GameData.Instance.GetPlayerById(next);
+			var Hunter = GameData.Instance.GetPlayerById(hunter);
+			if (newRed != null && newRed.Object != null && Hunter != null)
+			{
+				BatchedMessage batch = new BatchedMessage(Hunter.ClientId);
+				batch.QueueSetColor(newRed.Object, 0);
+				batch.FinishBatch();
+			}
+		}
+		public static float hitmanMatchDuration = 120f;
 		
         // Ключ - PlayerId, Значение - ID цвета
         public static Dictionary<byte, int> TrackedColors = new Dictionary<byte, int>();
@@ -181,7 +256,9 @@ namespace MultiModeMod
 
         public override void Load()
         {
-            var harmony = new Harmony("com.example.multimode");
+			MMPuLConfig.Load();
+			LoadGameSettings();
+            var harmony = new Harmony("MMPuL");
             harmony.PatchAll();
             AddComponent<MMPuLGUI>();
 			
@@ -197,6 +274,174 @@ namespace MultiModeMod
                                 "Кнопка для открытися меню MMPuL. Список всех доступных кнопок: https://docs.unity3d.com/Packages/com.unity.tiny@0.16/api/Unity.Tiny.Input.KeyCode.html");
 
         }
+			
+		private static void LoadGameSettings()
+		{
+			hideDebug = MMPuLConfig.GetBool("hideDebug", false);
+			alpha = MMPuLConfig.GetFloat("alpha", 0.5f);
+			ChanceofDeath = MMPuLConfig.GetInt("ChanceofDeath", 0);
+			disabledChatWinText = MMPuLConfig.GetBool("disabledChatWinText", false);
+			AllowColorCommand = MMPuLConfig.GetBool("AllowColorCommand", false);
+			AllowColorFortegreen = MMPuLConfig.GetBool("AllowColorFortegreen", false);
+			// Стандартный режим
+			MoreImpsMode = MMPuLConfig.GetBool("MoreImpsMode", false);
+			impcount = MMPuLConfig.GetInt("impcount", 3);
+
+			ChaosMode = MMPuLConfig.GetBool("ChaosMode", false);
+			ChaosInterval = MMPuLConfig.GetFloat("ChaosInterval", 5f);
+
+			SSPartyMode = MMPuLConfig.GetBool("SSPartyMode", false);
+			SSPartyEveryMode = MMPuLConfig.GetBool("SSPartyEveryMode", false);
+			SSPartySwapMode = MMPuLConfig.GetBool("SSPartySwapMode", false);
+
+			// Мини-игры
+			SameTasks = MMPuLConfig.GetBool("SameTasks", false);
+			MiniGameClone = MMPuLConfig.GetBool("MiniGameClone", false);
+			MiniGameCloneMaxFails = MMPuLConfig.GetInt("MiniGameCloneMaxFails", 3);
+			MiniGameSchool = MMPuLConfig.GetBool("MiniGameSchool", false);
+			MiniGameSchoolMaxFails = MMPuLConfig.GetInt("MiniGameSchoolMaxFails", 3);
+
+			// Зомби режим
+			ZombieSpawnImmediately = MMPuLConfig.GetBool("ZombieSpawnImmediately", false);
+			InfectionDistance = MMPuLConfig.GetFloat("InfectionDistance", 1f);
+			ZombieMatchDuration = MMPuLConfig.GetFloat("ZombieMatchDuration", 60f);
+			ZombieSpeedSetting = MMPuLConfig.GetFloat("ZombieSpeedSetting", 1f);
+			ZombieVisionSetting = MMPuLConfig.GetFloat("ZombieVisionSetting", 1f);
+
+			// Горячая картошка
+			PotatoTransferDistance = MMPuLConfig.GetFloat("PotatoTransferDistance", 1f);
+			PotatoDetonationTime = MMPuLConfig.GetFloat("PotatoDetonationTime", 15f);
+			PotatoTransferCooldown = MMPuLConfig.GetFloat("PotatoTransferCooldown", 1f);
+			PotatoMatchDuration = MMPuLConfig.GetFloat("PotatoMatchDuration", 120f);
+
+			// Заморозки
+			FreezeDistance = MMPuLConfig.GetFloat("FreezeDistance", 1f);
+			FreezeDeathTime = MMPuLConfig.GetFloat("FreezeDeathTime", 10f);
+			TaggerFreezeCooldown = MMPuLConfig.GetFloat("TaggerFreezeCooldown", 1f);
+			CrewUnfreezeCooldown = MMPuLConfig.GetFloat("CrewUnfreezeCooldown", 1f);
+			FreezeMatchDuration = MMPuLConfig.GetFloat("FreezeMatchDuration", 120f);
+			TaggerCount = MMPuLConfig.GetInt("TaggerCount", 1);
+			TaggerSpeedMod = MMPuLConfig.GetFloat("TaggerSpeedMod", 1f);
+
+			// Светофор
+			_trafficOnlyOne = MMPuLConfig.GetBool("_trafficOnlyOne", false);
+			TrafficGreenDuration = MMPuLConfig.GetFloat("TrafficGreenDuration", 10f);
+			TrafficYellowDuration = MMPuLConfig.GetFloat("TrafficYellowDuration", 1f);
+			TrafficRedDuration = MMPuLConfig.GetFloat("TrafficRedDuration", 10f);
+			TrafficMatchDuration = MMPuLConfig.GetFloat("TrafficMatchDuration", 120f);
+
+			// Копы и преступники
+			CopsCatchDistance = MMPuLConfig.GetFloat("CopsCatchDistance", 1f);
+			CopsCatchCooldownDuration = MMPuLConfig.GetFloat("CopsCatchCooldownDuration", 1f);
+			CopsCount = MMPuLConfig.GetInt("CopsCount", 1);
+			CopsMatchDuration = MMPuLConfig.GetFloat("CopsMatchDuration", 120f);
+
+			// Забег на скорость
+			RoomRushTimer = Mathf.Clamp(MMPuLConfig.GetFloat("RoomRushTimer", 20f), 10f, 45f);
+			
+			hitmanMatchDuration = MMPuLConfig.GetFloat("hitmanMatchDuration", 120f);
+			
+			RulesTextClassic = MMPuLConfig.GetString("RulesTextClassic", "Правила режима Классический:\n\nЧлены Экипажа должны вычислить и выкинуть с корабля всех Предателей путём голосования либо выполнить все задания. Предатели должны убить или выкинуть весь экипаж путём голосования. Предатели так же могут устроить саботаж и если Члены Экипажа не успеют вовремя починить то предталеи так же победят.");
+			RulesTextClassicHnS = MMPuLConfig.GetString("RulesTextClassicHnS", "Правила режима Прятки:\n\nМирные прячутца а предатели ищют.");
+			RulesTextClassicChaos = MMPuLConfig.GetString("RulesTextClassicChaos", "Правила под-режима Хаос:\n\nГлавные задачи Мирных и предателей такие же как и в классике, но каждые несколько секунд случайному живому игроку будет выдаваться случайная скорость/зрение/кд убийства.");
+			RulesTextClassicSSParty = MMPuLConfig.GetString("RulesTextClassicSSParty", "Правила под-режима Морф Вечеринка:\n\nГлавные задачи Мирных и предателей такие же как и в классике, но у всех игроков одинаковый облик, а если включен 'Свап' то все игроки меняются друг с другом обликами.");
+			RulesTextMiniGameClone = MMPuLConfig.GetString("RulesTextMiniGameClone", "Правила мини-игры Клон:\n\nЧлены Экипажа должны выполнить все свои задания и оставаться в живых. Предатели должны убить весь экипаж, предатель должен морфнуться в того игрока которого хочет убить, если предатель морфнулся в Игрока №1 а убил Игрока №2 то это будет считаться нарушением правил.");
+			RulesTextMiniGameSchool = MMPuLConfig.GetString("RulesTextMiniGameSchool", "Правила мини-игра Школа:\n\nЧлены Экипажа должны выполнить все свои задания и оставаться в живых. Предатели должны убить весь экипаж, предатель должен убивать только в коридорах.");
+			RulesTextZombie = MMPuLConfig.GetString("RulesTextZombie", "Правила режима Зомби:\n\nЦель Мирных (Голубых) выжить определенное количество секунд, цель Зобми (Зелёных) заразить всех Мирных. В начале игры Нулевой пациент (Предатель) заражается сразу/спустя 20 секунд, после этого он может заражать других игроков проходя рядом с ними. Заражённые игроки также могут заражать остальных.");
+			RulesTextHotPotato = MMPuLConfig.GetString("RulesTextHotPotato", "Правила режима Горячая Картошка:\n\nЦель Мирных (Голубых) выжить последним. В начале игры случайному игроку выдаётся картошка (Оранжевый). Игроки могут передавать картошку пройдя рядом, за 3 секунды до взрыва картошка становится чёрной, когда игрок взрывается и отправляется в призраки случайному человеку выдаётся картошка до тех пор пока не останется один игрок.");
+			RulesTextFreezeTag = MMPuLConfig.GetString("RulesTextFreezeTag", "Правила режима Заморозки:\n\nЦель Мирных (Лаймовых/Голубых) выжить определенное количество секунд, цель Таггеров (Красных) заморозить всех Мирных. Мирные могут размараживать замороженных игроков, чтобы разморозить или заморозить игрока нужно просто пройти рядом с ним, замороженные игроки не могут двигаться а так же если быть замороженным слишком долго то вы умрёте.");
+			RulesTextTraffic = MMPuLConfig.GetString("RulesTextTraffic", "Правила режима Светофор:\n\nЦель выполнить/выполнить-первым все задания. Когда ваш цвет лаймовый или жёлтый вы можете двигаться. Когда ваш цвет красный вам запрещено двигаться иначе вы умрёте. После выполнения всех заданий вы станете голубым.");
+			RulesTextFFA = MMPuLConfig.GetString("RulesTextFFA", "Правила режима Все Против Всех:\n\nНикаких правил тупо мочим друг друга, все игроки являются предателями, последний выживший побеждает.");
+			RulesTextCNR = MMPuLConfig.GetString("RulesTextCNR", "Правила режима Копы И Преступники:\n\nЦель Мирных (Черных/Желтых) выжить определенное количество секунд, цель Копов (Синих) поймать всех преступников. Чтобы поймать/освободить преступника нужно просто пройти рядом. Когда вас поймают вы тпхнитесь на случайный люк, станете желтым и не сможете двигаться до тех пор пока вас не освободят.");
+			RulesTextRoomRush = MMPuLConfig.GetString("RulesTextRoomRush", "Правила режима Забег На Скорость:\n\nЦель добраться до нужной комнаты как можно быстрее, если вы прибежите последним или не успеете то вы умрёте. Чтобы понять где нужная комната просто посмотрите где находится ваше единственное задание.");
+			RulesTextHitman = MMPuLConfig.GetString("RulesTextHitman", "Правила режима Хитман:\n\nУ каждого игрока есть цель (на вашем экране она красная). Убейте свою цель, чтобы получить её цель. Если убьёте не того — вы умрёте. Побеждает последний выживший, а если время вышло — все выжившие.");
+		}
+		
+		private static void SaveGameSettings()
+		{
+			MMPuLConfig.SetBool("hideDebug", hideDebug);
+			MMPuLConfig.SetFloat("alpha", alpha);
+			MMPuLConfig.SetInt("ChanceofDeath", ChanceofDeath);
+			MMPuLConfig.SetBool("disabledChatWinText", disabledChatWinText);
+			MMPuLConfig.SetBool("AllowColorCommand", AllowColorCommand);
+			MMPuLConfig.SetBool("AllowColorFortegreen", AllowColorFortegreen);
+			// Стандартный режим
+			MMPuLConfig.SetBool("MoreImpsMode", MoreImpsMode);
+			MMPuLConfig.SetInt("impcount", impcount);
+
+			MMPuLConfig.SetBool("ChaosMode", ChaosMode);
+			MMPuLConfig.SetFloat("ChaosInterval", ChaosInterval);
+
+			MMPuLConfig.SetBool("SSPartyMode", SSPartyMode);
+			MMPuLConfig.SetBool("SSPartyEveryMode", SSPartyEveryMode);
+			MMPuLConfig.SetBool("SSPartySwapMode", SSPartySwapMode);
+
+			// Мини-игры
+			MMPuLConfig.SetBool("SameTasks", SameTasks);
+			MMPuLConfig.SetBool("MiniGameClone", MiniGameClone);
+			MMPuLConfig.SetInt("MiniGameCloneMaxFails", MiniGameCloneMaxFails);
+			MMPuLConfig.SetBool("MiniGameSchool", MiniGameSchool);
+			MMPuLConfig.SetInt("MiniGameSchoolMaxFails", MiniGameSchoolMaxFails);
+
+			// Зомби режим
+			MMPuLConfig.SetBool("ZombieSpawnImmediately", ZombieSpawnImmediately);
+			MMPuLConfig.SetFloat("InfectionDistance", InfectionDistance);
+			MMPuLConfig.SetFloat("ZombieMatchDuration", ZombieMatchDuration);
+			MMPuLConfig.SetFloat("ZombieSpeedSetting", ZombieSpeedSetting);
+			MMPuLConfig.SetFloat("ZombieVisionSetting", ZombieVisionSetting);
+
+			// Горячая картошка
+			MMPuLConfig.SetFloat("PotatoTransferDistance", PotatoTransferDistance);
+			MMPuLConfig.SetFloat("PotatoDetonationTime", PotatoDetonationTime);
+			MMPuLConfig.SetFloat("PotatoTransferCooldown", PotatoTransferCooldown);
+			MMPuLConfig.SetFloat("PotatoMatchDuration", PotatoMatchDuration);
+
+			// Заморозки
+			MMPuLConfig.SetFloat("FreezeDistance", FreezeDistance);
+			MMPuLConfig.SetFloat("FreezeDeathTime", FreezeDeathTime);
+			MMPuLConfig.SetFloat("TaggerFreezeCooldown", TaggerFreezeCooldown);
+			MMPuLConfig.SetFloat("CrewUnfreezeCooldown", CrewUnfreezeCooldown);
+			MMPuLConfig.SetFloat("FreezeMatchDuration", FreezeMatchDuration);
+			MMPuLConfig.SetInt("TaggerCount", TaggerCount);
+			MMPuLConfig.SetFloat("TaggerSpeedMod", TaggerSpeedMod);
+
+			// Светофор
+			MMPuLConfig.SetBool("_trafficOnlyOne", _trafficOnlyOne);
+			MMPuLConfig.SetFloat("TrafficGreenDuration", TrafficGreenDuration);
+			MMPuLConfig.SetFloat("TrafficYellowDuration", TrafficYellowDuration);
+			MMPuLConfig.SetFloat("TrafficRedDuration", TrafficRedDuration);
+			MMPuLConfig.SetFloat("TrafficMatchDuration", TrafficMatchDuration);
+
+			// Копы и преступники
+			MMPuLConfig.SetFloat("CopsCatchDistance", CopsCatchDistance);
+			MMPuLConfig.SetFloat("CopsCatchCooldownDuration", CopsCatchCooldownDuration);
+			MMPuLConfig.SetInt("CopsCount", CopsCount);
+			MMPuLConfig.SetFloat("CopsMatchDuration", CopsMatchDuration);
+
+			// Забег на скорость
+			MMPuLConfig.SetFloat("RoomRushTimer", RoomRushTimer);
+			
+			MMPuLConfig.SetFloat("hitmanMatchDuration", hitmanMatchDuration);
+			
+			MMPuLConfig.SetString("RulesTextClassic", RulesTextClassic);
+			MMPuLConfig.SetString("RulesTextClassicHnS", RulesTextClassicHnS);
+			MMPuLConfig.SetString("RulesTextClassicChaos", RulesTextClassicChaos);
+			MMPuLConfig.SetString("RulesTextClassicSSParty", RulesTextClassicSSParty);
+			MMPuLConfig.SetString("RulesTextMiniGameClone", RulesTextMiniGameClone);
+			MMPuLConfig.SetString("RulesTextMiniGameSchool", RulesTextMiniGameSchool);
+			MMPuLConfig.SetString("RulesTextZombie", RulesTextZombie);
+			MMPuLConfig.SetString("RulesTextHotPotato", RulesTextHotPotato);
+			MMPuLConfig.SetString("RulesTextFreezeTag", RulesTextFreezeTag);
+			MMPuLConfig.SetString("RulesTextTraffic", RulesTextTraffic);
+			MMPuLConfig.SetString("RulesTextFFA", RulesTextFFA);
+			MMPuLConfig.SetString("RulesTextCNR", RulesTextCNR);
+			MMPuLConfig.SetString("RulesTextRoomRush", RulesTextRoomRush);
+			MMPuLConfig.SetString("RulesTextHitman", RulesTextHitman);
+			
+			// Записываем всё в файл
+			MMPuLConfig.Save();
+		}
+
 		
         public class MMPuLGUI : MonoBehaviour
         {
@@ -205,9 +450,8 @@ namespace MultiModeMod
 			public MMPuLGUI(IntPtr ptr) : base(ptr) { } 
 			private Vector2 scrollPos;
 			private Vector2 scrollPos2;
-			private float alpha = 0.5f;
 			private bool InSettings = false;
-			
+			private const float SendCooldown = 10f;
 			
 			GUIStyle windowStyle;
 			
@@ -227,7 +471,7 @@ namespace MultiModeMod
 				windowStyle.onFocused.background = bg;
 				windowStyle.onActive.background = bg;
 				
-                _windowRect = GUI.Window(8001, _windowRect, (GUI.WindowFunction)DrawWindow, "MMPuL 1.10.0 by @hostmods", windowStyle);
+                _windowRect = GUI.Window(8001, _windowRect, (GUI.WindowFunction)DrawWindow, $"MMPuL {mmpulver} by @hostmods", windowStyle);
             }
 			
 			private void DrawWindow(int id)
@@ -244,8 +488,8 @@ namespace MultiModeMod
 				}
 				
 				GUILayout.FlexibleSpace();
-				if (GUILayout.Button("️Z", GUILayout.Width(25), GUILayout.Height(25))) {InSettings = !InSettings;}
-				if (GUILayout.Button("Х", GUILayout.Width(25), GUILayout.Height(25))) {ShowMenu = false;}
+				if (GUILayout.Button("️☀", GUILayout.Width(25), GUILayout.Height(25))) {InSettings = !InSettings;}
+				if (GUILayout.Button("╳", GUILayout.Width(25), GUILayout.Height(25))) {ShowMenu = false;}
 				GUILayout.EndHorizontal();
 				GUILayout.Space(20);
 				GUILayout.EndVertical();
@@ -268,6 +512,7 @@ namespace MultiModeMod
 					if (GUILayout.Button("<size=10px>ФФА</size>") && a != b) {GameModeTab = 7;}
 					if (GUILayout.Button("<size=10px>Копы&Робберс</size>") && a != b) {GameModeTab = 8;}
 					if (GUILayout.Button("<size=10px>Забег</size>") && a != b) {GameModeTab = 9;}
+					if (GUILayout.Button("<size=10px>Хитман</size>") && a != b) {GameModeTab = 10;}
 				}
 				else
 				{
@@ -351,7 +596,7 @@ namespace MultiModeMod
 						case 3:
 							GUILayout.Label("<b>Зомби Режим</b>");
 							GUILayout.Space(10);
-							
+							ZombieSpawnImmediately = GUILayout.Toggle(ZombieSpawnImmediately, "Зомби спавнится сразу");
 							GUILayout.Label($"Дистанция заражения: {InfectionDistance:F1}m");
 							InfectionDistance = GUILayout.HorizontalSlider(InfectionDistance, 0.5f, 1.5f);
 							
@@ -371,9 +616,8 @@ namespace MultiModeMod
 							GUILayout.Label("<b>Горячая картошка</b>");
 							GUILayout.Space(10);
 							
-							GUILayout.Label($"Дистанция передачи: {InfectionDistance:F1}m");
-							InfectionDistance = GUILayout.HorizontalSlider(InfectionDistance, 0.5f, 1.5f);
-							PotatoTransferDistance = InfectionDistance; // Синхронизируем
+							GUILayout.Label($"Дистанция передачи: {PotatoTransferDistance:F1}m");
+							PotatoTransferDistance = GUILayout.HorizontalSlider(PotatoTransferDistance, 0.5f, 1.5f);
 
 							GUILayout.Label($"Время взрыва картошки: {PotatoDetonationTime:F0}s");
 							PotatoDetonationTime = GUILayout.HorizontalSlider(PotatoDetonationTime, 5f, 45f);
@@ -392,7 +636,7 @@ namespace MultiModeMod
 							GUILayout.Label("<b>Заморозки</b>");
 							GUILayout.Space(10);
 							
-							bool isHideNSeek = false;
+							/* bool isHideNSeek = false;
 							if (GameManager.Instance != null && GameManager.Instance.LogicOptions != null && GameManager.Instance.LogicOptions.currentGameOptions != null)
 							{
 								var gMode = GameManager.Instance.LogicOptions.currentGameOptions.GameMode;
@@ -402,33 +646,30 @@ namespace MultiModeMod
 							if (!isHideNSeek)
 							{
 								GUILayout.Label("<b>Режим Заморозки работает только\nв режиме ПРЯТОК (Hide & Seek)!</b>");
-							}
-							else
-							{
-								GUILayout.Label($"Дистанция контакта: {FreezeDistance:F1}m");
-								FreezeDistance = GUILayout.HorizontalSlider(FreezeDistance, 0.5f, 1.5f);
+							} */
+							GUILayout.Label($"Дистанция контакта: {FreezeDistance:F1}m");
+							FreezeDistance = GUILayout.HorizontalSlider(FreezeDistance, 0.5f, 1.5f);
 
-								GUILayout.Label($"Время до смерти во льду: {FreezeDeathTime:F0}s");
-								FreezeDeathTime = Mathf.Round(GUILayout.HorizontalSlider(FreezeDeathTime, 5f, 30f));
+							GUILayout.Label($"Время до смерти во льду: {FreezeDeathTime:F0}s");
+							FreezeDeathTime = Mathf.Round(GUILayout.HorizontalSlider(FreezeDeathTime, 5f, 30f));
 
-								GUILayout.Label($"Кд заморозки (Салка): {TaggerFreezeCooldown:F2}s");
-								float rawTaggerCd = GUILayout.HorizontalSlider(TaggerFreezeCooldown, 0.5f, 5.0f);
-								TaggerFreezeCooldown = Mathf.Round(rawTaggerCd / 0.05f) * 0.05f;
+							GUILayout.Label($"Кд заморозки (Таггер): {TaggerFreezeCooldown:F2}s");
+							float rawTaggerCd = GUILayout.HorizontalSlider(TaggerFreezeCooldown, 0.5f, 5.0f);
+							TaggerFreezeCooldown = Mathf.Round(rawTaggerCd / 0.05f) * 0.05f;
 
-								GUILayout.Label($"Кд разморозки (Мирный): {CrewUnfreezeCooldown:F2}s");
-								float rawCrewCd = GUILayout.HorizontalSlider(CrewUnfreezeCooldown, 0.5f, 5.0f);
-								CrewUnfreezeCooldown = Mathf.Round(rawCrewCd / 0.05f) * 0.05f;
+							GUILayout.Label($"Кд разморозки (Мирный): {CrewUnfreezeCooldown:F2}s");
+							float rawCrewCd = GUILayout.HorizontalSlider(CrewUnfreezeCooldown, 0.5f, 5.0f);
+							CrewUnfreezeCooldown = Mathf.Round(rawCrewCd / 0.05f) * 0.05f;
 
-								GUILayout.Label($"Длительность матча: {FreezeMatchDuration:F0}s");
-								FreezeMatchDuration = Mathf.Round(GUILayout.HorizontalSlider(FreezeMatchDuration, 60f, 300f) / 10f) * 10f;
+							GUILayout.Label($"Длительность матча: {FreezeMatchDuration:F0}s");
+							FreezeMatchDuration = Mathf.Round(GUILayout.HorizontalSlider(FreezeMatchDuration, 60f, 300f) / 10f) * 10f;
 
-								GUILayout.Label($"Количество Салок: {TaggerCount}");
-								TaggerCount = Mathf.RoundToInt(GUILayout.HorizontalSlider(TaggerCount, 1f, 3f));
+							GUILayout.Label($"Количество Таггеров: {TaggerCount}");
+							TaggerCount = Mathf.RoundToInt(GUILayout.HorizontalSlider(TaggerCount, 1f, 3f));
 
-								GUILayout.Label($"Скорость Салки: {TaggerSpeedMod:F2}x (множитель)");
-								float rawSpeed = GUILayout.HorizontalSlider(TaggerSpeedMod, 1.00f, 2.00f);
-								TaggerSpeedMod = Mathf.Round(rawSpeed / 0.05f) * 0.05f;
-							}
+							GUILayout.Label($"Скорость Таггеров: {TaggerSpeedMod:F2}x (множитель)");
+							float rawSpeed = GUILayout.HorizontalSlider(TaggerSpeedMod, 1.00f, 2.00f);
+							TaggerSpeedMod = Mathf.Round(rawSpeed / 0.05f) * 0.05f;
 							break;
 							
 						case 6:
@@ -463,7 +704,7 @@ namespace MultiModeMod
 						case 8:
 							GUILayout.Label("<b>Копы И Приступники</b>");
 							GUILayout.Space(10);
-							bool isHideNSeek2 = false;
+							/* bool isHideNSeek2 = false;
 							if (GameManager.Instance != null && GameManager.Instance.LogicOptions != null && GameManager.Instance.LogicOptions.currentGameOptions != null)
 							{
 								var gMode2 = GameManager.Instance.LogicOptions.currentGameOptions.GameMode;
@@ -473,22 +714,19 @@ namespace MultiModeMod
 							if (!isHideNSeek2)
 							{
 								GUILayout.Label("<b>Режим Копы и Преступник работает только\nв режиме ПРЯТОК (Hide & Seek)!</b>");
-							}
-							else
-							{
-								SameTasks = GUILayout.Toggle(SameTasks, "У всех одинаковые задания");
-								GUILayout.Label($"Дистанция поимки: {CopsCatchDistance:F1}m");
-								CopsCatchDistance = GUILayout.HorizontalSlider(CopsCatchDistance, 0.5f, 1.5f);
-								
-								GUILayout.Label($"Перезарядка поимки: {CopsCatchCooldownDuration:F1}s");
-								CopsCatchCooldownDuration = Mathf.Round(GUILayout.HorizontalSlider(CopsCatchCooldownDuration, 0.5f, 2f) / 0.1f) * 0.1f;
-								
-								GUILayout.Label($"Количество копов: {CopsCount}");
-								CopsCount = Mathf.RoundToInt(GUILayout.HorizontalSlider(CopsCount, 1f, 3f));
-								
-								GUILayout.Label($"Длительность матча: {CopsMatchDuration:F0}s");
-								CopsMatchDuration = Mathf.Round(GUILayout.HorizontalSlider(CopsMatchDuration, 60f, 300f) / 10f) * 10f;
-							}
+							} */
+							SameTasks = GUILayout.Toggle(SameTasks, "У всех одинаковые задания");
+							GUILayout.Label($"Дистанция поимки: {CopsCatchDistance:F1}m");
+							CopsCatchDistance = GUILayout.HorizontalSlider(CopsCatchDistance, 0.5f, 1.5f);
+							
+							GUILayout.Label($"Перезарядка поимки: {CopsCatchCooldownDuration:F1}s");
+							CopsCatchCooldownDuration = Mathf.Round(GUILayout.HorizontalSlider(CopsCatchCooldownDuration, 0.5f, 2f) / 0.1f) * 0.1f;
+							
+							GUILayout.Label($"Количество копов: {CopsCount}");
+							CopsCount = Mathf.RoundToInt(GUILayout.HorizontalSlider(CopsCount, 1f, 3f));
+							
+							GUILayout.Label($"Длительность матча: {CopsMatchDuration:F0}s");
+							CopsMatchDuration = Mathf.Round(GUILayout.HorizontalSlider(CopsMatchDuration, 60f, 300f) / 10f) * 10f;
 							break;
 						
 						case 9:
@@ -496,6 +734,13 @@ namespace MultiModeMod
 							GUILayout.Space(10);
 							GUILayout.Label($"Время на то чтобы добежать до комнаты: {RoomRushTimer}s");
 							RoomRushTimer = Mathf.RoundToInt(GUILayout.HorizontalSlider(RoomRushTimer, 10f, 45f));
+							break;
+						
+						case 10:
+							GUILayout.Label("<b>Хитман</b>");
+							GUILayout.Space(10);
+							GUILayout.Label($"Длительность матча: {hitmanMatchDuration}s");
+							hitmanMatchDuration = Mathf.Round(GUILayout.HorizontalSlider(hitmanMatchDuration, 60f, 300f) / 10f) * 10f;
 							break;
 
 						default:
@@ -541,30 +786,193 @@ namespace MultiModeMod
 							GUILayout.Space(5);
 							AllowColorCommand = GUILayout.Toggle(AllowColorCommand, "Разрешить всем использовать /color");
 							AllowColorFortegreen = GUILayout.Toggle(AllowColorFortegreen, "Разрешить фортегрин в /color");
+							GUILayout.Space(5);
+							bool newFlipSkeld = GUILayout.Toggle(flipSkeld, "Перевернуть карту The Skeld");
+
+							if (newFlipSkeld != flipSkeld)
+							{
+								flipSkeld = newFlipSkeld;
+								if (AmongUsClient.Instance != null) {
+									var prefabs = AmongUsClient.Instance.ShipPrefabs;
+									AssetReference temp = prefabs[0];
+									prefabs[0] = prefabs[3];
+									prefabs[3] = temp; }
+							}
 							break;
 
 						case 3:
 							GUILayout.Label("<b>Настройки прочее</b>");
 							GUILayout.Space(10);
 							GUILayout.Label("Дебаг инфо");
-							if (PlayerControl.LocalPlayer != null) GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {IsPlayerInRoom(PlayerControl.LocalPlayer)}");
-							if (PlayerControl.LocalPlayer != null) GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {HostRoom1SAgo()}");
-							if (PlayerControl.LocalPlayer != null) GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {PlayerControl.LocalPlayer.GetTruePosition()}");
-							if (PlayerControl.LocalPlayer != null) GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {HostPos1SAgo()}");
-							if (PlayerControl.LocalPlayer != null) GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {string.Join(", ", PlayerRooms(PlayerControl.LocalPlayer).Select(room => room.RoomId))}");
+							hideDebug = GUILayout.Toggle(hideDebug, "Скрыть дебаг инфо");
+							if (!hideDebug) {
+								try {
+								if (PlayerControl.LocalPlayer != null) 
+								{
+									GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {IsPlayerInRoom(PlayerControl.LocalPlayer)}");
+									GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {HostRoom1SAgo()}");
+									GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {PlayerControl.LocalPlayer.GetTruePosition()}");
+									GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {HostPos1SAgo()}");
+									GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {string.Join(", ", PlayerRooms(PlayerControl.LocalPlayer).Select(room => room.RoomId))}");
+								}
+								}
+								catch {}
+							}
 							GUILayout.Space(10);
-							GUILayout.Label("Сохранение настроек режимов и прочее (В разработке...)");
-							GUILayout.BeginHorizontal();
+							GUILayout.Label("Сохранение настроек режимов и прочее");
 							if (GUILayout.Button("<b>Сохранить настройки</b>"))
 							{
+								SaveGameSettings();
 							}
-							if (GUILayout.Button("<b>Загрузить настройки</b>"))
+							if (GUILayout.Button("<b>Отправить в чат правила выбранного режима</b>") && Time.time >= nextSendTime)
 							{
+								nextSendTime = Time.time + SendCooldown;
+								switch (GameModeTab)
+								{
+									case 1:
+										if (!ChaosMode && !SSPartyMode) {
+											if (GameManager.Instance.LogicOptions.currentGameOptions.GameMode == GameModes.HideNSeek || GameManager.Instance.LogicOptions.currentGameOptions.GameMode == GameModes.SeekFools) SendChatText(RulesTextClassicHnS, true);
+											else SendChatText(RulesTextClassic, true);
+										}
+										if (ChaosMode) SendChatText(RulesTextClassicChaos, true);
+										if (SSPartyMode) SendChatText(RulesTextClassicSSParty, true);
+										break;
+									
+									case 2:
+										if (MiniGameClone) SendChatText(RulesTextMiniGameClone, true);
+										if (MiniGameSchool) SendChatText(RulesTextMiniGameSchool, true);
+										break;
+									
+									case 3:
+										SendChatText(RulesTextZombie, true);
+										break;
+									
+									case 4:
+										SendChatText(RulesTextHotPotato, true);
+										break;
+									
+									case 5:
+										SendChatText(RulesTextFreezeTag, true);
+										break;
+									
+									case 6:
+										SendChatText(RulesTextTraffic, true);
+										break;
+									
+									case 7:
+										SendChatText(RulesTextFFA, true);
+										break;
+									
+									case 8:
+										SendChatText(RulesTextCNR, true);
+										break;
+									
+									case 9:
+										SendChatText(RulesTextRoomRush, true);
+										break;
+									
+									case 10:
+										SendChatText(RulesTextHitman, true);
+										break;
+								}
 							}
-							GUILayout.EndHorizontal();
-							if (GUILayout.Button("<b>Отправить в чат правила выбранного режима</b>"))
+							if (GUILayout.Button("<b>Отправить в чат настройки выбранного режима</b>") && Time.time >= nextSendTime)
 							{
+								nextSendTime = Time.time + SendCooldown;
+								string modeSettings;
+								switch (GameModeTab)
+								{
+									case 1:
+										modeSettings = "Настройки режима Классический:\n\n";
+										if (MoreImpsMode) modeSettings += $"Кастом кол-во предов: {impcount:F0}\n\n";
+										if (ChaosMode) modeSettings += $"Интервал случайных событий: {ChaosInterval:F1}s\n\n";
+										if (SSPartyMode) modeSettings += $"Морф Вечеринка: {SSPartyMode}\nМенять облик каждый раунд: {SSPartyEveryMode}\nСвап: {SSPartySwapMode}";
+										SendChatText(modeSettings, false);
+										break;
+
+									case 2:
+										modeSettings = "Настройки режима Мини-игры:\n\n";
+										if (MiniGameClone) modeSettings += $"Клон: макс кол-во ошибок преда: {MiniGameCloneMaxFails:F0}";
+										if (MiniGameSchool) modeSettings += $"Школа: макс кол-во ошибок преда: {MiniGameSchoolMaxFails:F0}";
+										modeSettings += $"\n\nОдинаковые задания у всех: {SameTasks}";
+										SendChatText(modeSettings, false);
+										break;
+
+									case 3:
+										modeSettings = "Настройки режима Зомби:\n\n";
+										modeSettings += $"Зомби спавнится сразу: {ZombieSpawnImmediately}\n";
+										modeSettings += $"Дистанция заражения: {InfectionDistance:F1}m\n";
+										modeSettings += $"Авто-победа мирных: {ZombieMatchDuration:F0}s\n";
+										modeSettings += $"Скорость для Зомби: {ZombieSpeedSetting:F2}x\n";
+										modeSettings += $"Зрение для Зомби: {ZombieVisionSetting:F2}x";
+										SendChatText(modeSettings, false);
+										break;
+										
+									case 4:
+										modeSettings = "Настройки режима Картошка:\n\n";
+										modeSettings += $"Дистанция передачи: {PotatoTransferDistance:F1}m\n";
+										modeSettings += $"Время взрыва картошки: {PotatoDetonationTime:F0}s\n";
+										modeSettings += $"Задержка передачи: {PotatoTransferCooldown:F2}s\n";
+										modeSettings += $"Длительность матча: {PotatoMatchDuration:F0}s";
+										SendChatText(modeSettings, false);
+										break;
+										
+									case 5:
+										modeSettings = "Настройки режима Заморозки:\n\n";
+										modeSettings += $"Дистанция контакта: {FreezeDistance:F1}m\n";
+										modeSettings += $"Время до смерти во льду: {FreezeDeathTime:F0}s\n";
+										modeSettings += $"Кд заморозки (Таггер): {TaggerFreezeCooldown:F2}s\n";
+										modeSettings += $"Кд разморозки (Мирн): {CrewUnfreezeCooldown:F2}s\n";
+										modeSettings += $"Длительность матча: {FreezeMatchDuration:F0}s\n";
+										modeSettings += $"Количество Таггеров: {TaggerCount}\n";
+										modeSettings += $"Скорость Таггеров (множитель): {TaggerSpeedMod:F2}x";
+										SendChatText(modeSettings, false);
+										break;
+										
+									case 6:
+										modeSettings = "Настройки режима Светофор:\n\n";
+										modeSettings += $"Время зеленого света: {TrafficGreenDuration:F0}s\n";
+										modeSettings += $"Время желтого света: {TrafficYellowDuration:F2}s\n";
+										modeSettings += $"Время красного света: {TrafficRedDuration:F0}s\n";
+										modeSettings += $"Длительность матча: {TrafficMatchDuration:F0}s\n";
+										modeSettings += $"Побеждает первый выполнивший задания: {_trafficOnlyOne}\n\n";
+										modeSettings += $"Одинаковые задания у всех: {SameTasks}";
+										SendChatText(modeSettings, false);
+										break;
+										
+									case 7:
+										modeSettings = "Настройки режима FFA:\n\n";
+										modeSettings += $"В данном режиме настройки не прилагаются";
+										SendChatText(modeSettings, false);
+										break;
+										
+									case 8:
+										modeSettings = "Настройки режима Копы и Преступники:\n\n";
+										modeSettings += $"Дистанция поимки: {CopsCatchDistance:F1}m\n";
+										modeSettings += $"Перезарядка поимки: {CopsCatchCooldownDuration:F1}s\n";
+										modeSettings += $"Количество копов: {CopsCount}\n";
+										modeSettings += $"Длительность матча: {CopsMatchDuration:F0}s\n\n";
+										modeSettings += $"Одинаковые задания у всех: {SameTasks}";
+										SendChatText(modeSettings, false);
+										break;
+									
+									case 9:
+										modeSettings = "Настройки режима Забег На Скорость:\n\n";
+										modeSettings += $"Время на то чтобы добежать до комнаты: {RoomRushTimer}s";
+										SendChatText(modeSettings, false);
+										break;
+									
+									case 10:
+										modeSettings = "Настройки режима Хитман:\n\n";
+										modeSettings += $"Длительность матча: {hitmanMatchDuration:F0}s";
+										SendChatText(modeSettings, false);
+										break;
+
+									default:
+										break;
+								}
 							}
+							disabledChatWinText = GUILayout.Toggle(disabledChatWinText, "Отключить отправку победителей в чат");
 							break;
 
 						default:
@@ -591,11 +999,14 @@ namespace MultiModeMod
 				return result;
 			}
         }
+		
 		public static readonly HashSet<(byte Map, SystemTypes Room)> Hallways = new()
 		{
 			(1, SystemTypes.Decontamination),
 			(1, SystemTypes.Balcony),
 			(2, SystemTypes.Dropship),
+			(2, SystemTypes.Decontamination2),
+			(2, SystemTypes.Decontamination3),
 			(4, SystemTypes.HallOfPortraits),
 			(5, SystemTypes.UpperEngine),
 			(5, SystemTypes.Dropship),
@@ -679,7 +1090,164 @@ namespace MultiModeMod
 		}
 		public static Vector2 HostPos1SAgo() {return Coroutines.Instance.GetPosition05SecondsAgo(PlayerControl.LocalPlayer);}
 		public static bool HostRoom1SAgo() {return Coroutines.Instance.WasPlayerInRoom05SecondsAgo(PlayerControl.LocalPlayer);}
+		
+		
+		private static void SendChatText(string text, bool splitBySpaces)
+		{
+			if (string.IsNullOrEmpty(text))
+				return;
 
+			if (PlayerControl.LocalPlayer == null)
+				return;
+
+			const int MaxLength = 120;
+
+			// Если цифр больше 6, заменяем все цифры на символы в кружочках
+			int digitCount = 0;
+
+			foreach (char c in text)
+			{
+				if (char.IsDigit(c))
+					digitCount++;
+			}
+
+			if (digitCount >= 6)
+			{
+				string normalDigits = "0123456789";
+				string circledDigits = "０１２３４５６７８９";
+
+				StringBuilder converted = new StringBuilder(text.Length);
+
+				foreach (char c in text)
+				{
+					int index = normalDigits.IndexOf(c);
+
+					if (index >= 0)
+						converted.Append(circledDigits[index]);
+					else
+						converted.Append(c);
+				}
+
+				text = converted.ToString();
+			}
+
+			// Выбираем разделитель
+			char separator = splitBySpaces ? ' ' : '\n';
+
+			string[] parts = text.Split(
+				new char[] { separator },
+				StringSplitOptions.None
+			);
+
+			List<string> messages = new List<string>();
+
+			StringBuilder currentMessage = new StringBuilder();
+
+			foreach (string part in parts)
+			{
+				// Если отдельное слово длиннее лимита,
+				// разбиваем его принудительно
+				if (part.Length > MaxLength)
+				{
+					if (currentMessage.Length > 0)
+					{
+						messages.Add(currentMessage.ToString());
+						currentMessage.Clear();
+					}
+
+					for (int i = 0; i < part.Length; i += MaxLength)
+					{
+						int length = Math.Min(MaxLength, part.Length - i);
+						messages.Add(part.Substring(i, length));
+					}
+
+					continue;
+				}
+
+				int additionalLength = part.Length;
+
+				if (currentMessage.Length > 0)
+					additionalLength++; // Пробел или перенос строки
+
+				// Проверяем, помещается ли часть в текущее сообщение
+				if (currentMessage.Length + additionalLength > MaxLength)
+				{
+					messages.Add(currentMessage.ToString());
+					currentMessage.Clear();
+				}
+
+				if (currentMessage.Length > 0)
+					currentMessage.Append(separator);
+
+				currentMessage.Append(part);
+			}
+
+			// Добавляем остаток
+			if (currentMessage.Length > 0)
+				messages.Add(currentMessage.ToString());
+
+			// Отправляем сообщения
+			foreach (string message in messages)
+			{
+				PlayerControl.LocalPlayer.RpcSendChat(message);
+			}
+			PlayerControl.LocalPlayer.RpcSendChat(modifiedLobbyText);
+		}
+		public static void BuildChatWinText(string impP, string crwP, GM gm, bool teamwin, bool discon)
+		{
+			ChatWinText = "";
+			switch (gm)
+			{
+				case GM.Classic:
+					if (discon) {
+						ChatWinText += $"Предатели вышли:\n\nМирные:\n{crwP}\nПредатели:\n{impP}"; }
+					else {
+						if (teamwin) ChatWinText += $"Предатели победили:\n\nПредатели:\n{impP}\nМирные:\n{crwP}";
+						else ChatWinText += $"Мирные победили:\n\nМирные:\n{crwP}\nПредатели:\n{impP}"; }
+					break;
+				case GM.Zombie:
+					if (discon) {
+						ChatWinText += $"Зомби вышли:\n\nМирные:\n{crwP}\nЗомби:\n{impP}"; }
+					else {
+						if (teamwin) ChatWinText += $"Зомби победили:\n\nЗомби:\n{impP}";
+						else ChatWinText += $"Мирные победили:\n\nМирные:\n{crwP}\nЗомби:\n{impP}"; }
+					break;
+				case GM.HotPotato:
+					if (teamwin) ChatWinText += $"Итоги Картошки:\n\nПобедитель:\n{impP}\nВзорвались:\n{crwP}";
+					break;
+				case GM.FreezeTag:
+					if (discon) {
+						ChatWinText += $"Таггеры вышли:\n\nМирные:\n{crwP}\nТаггеры:\n{impP}"; }
+					else {
+						if (teamwin) ChatWinText += $"Таггеры победили:\n\nТаггеры:\n{impP}\nМирные:\n{crwP}";
+						else ChatWinText += $"Мирные победили:\n\nМирные:\n{crwP}\nТаггеры:\n{impP}"; }
+					break;
+				case GM.Traffic:
+					if (teamwin) ChatWinText += $"Итоги Светофора:\n\nПобедители:\n{impP}\nПроигравшие:\n{crwP}";
+					break;
+				case GM.FFA:
+					if (teamwin) ChatWinText += $"Итоги ФФА:\n\nПобедитель:\n{impP}\nПроигравшие:\n{crwP}";
+					break;
+				case GM.CNR:
+					if (discon) {
+						ChatWinText += $"Копы вышли:\n\nПреступники:\n{crwP}\nКопы:\n{impP}"; }
+					else {
+						if (teamwin) ChatWinText += $"Копы победили:\n\nКопы:\n{impP}\nПреступники:\n{crwP}";
+						else ChatWinText += $"Приступники победили:\n\nПреступники:\n{crwP}\nКопы:\n{impP}"; }
+					break;
+				case GM.RoomRush:
+					if (teamwin) ChatWinText += $"Итоги Забега:\n\nПобедитель:\n{impP}\nПроигравшие:\n{crwP}";
+					break;
+					
+				case GM.Hitman:
+					if (discon) {
+						ChatWinText += $"Время вышло:\n\nЖивые:\n{impP}\nМертвые:\n{crwP}"; }
+					else {
+						if (teamwin) ChatWinText += $"Итоги Хитмана:\n\nПобедитель:\n{impP}\nПроигравшие:\n{crwP}"; }
+					break;
+			}
+		}
+		
         [HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.Update))]
         public static class UpdatePatch
         {
@@ -797,15 +1365,15 @@ namespace MultiModeMod
 						
 						RoomRushActive = false;
 						
+						hitmanGameActive = false;
+						hitmanTargets.Clear();
+						
 						TrackedColors.Clear();
 					}
                 }
-				if (!MultiModePlugin.NeedToResetLobby) return;
-				// Используем твою проверку из Гидры: если корабль еще существует, значит мы еще не в лобби!
-				if (ShipStatus.Instance != null) return;
+				
 
-				// Если мы уже в лобби, начинаем копить время (Time.deltaTime — время между кадрами)
-				MultiModePlugin.ResetTimer += Time.deltaTime;
+				if (MultiModePlugin.NeedToResetLobby && ShipStatus.Instance == null) MultiModePlugin.ResetTimer += Time.deltaTime;
 
 				// Ждем ровно 3 секунды, пока всё окончательно прогрузится
 				if (MultiModePlugin.ResetTimer >= 3.0f)
@@ -818,6 +1386,9 @@ namespace MultiModeMod
 					{
 						endfromgame = false;
 						CustomNetworkHelper.ResetAllPlayersToLobbySettings();
+						
+						if (ChatWinText != "" && !disabledChatWinText) SendChatText(ChatWinText, false);
+						ChatWinText = "";
 					}
 				}
             }
@@ -830,6 +1401,25 @@ namespace MultiModeMod
 				endfromgame = true;
 			}
 		}
+		[HarmonyPatch(typeof(GameManager), nameof(GameManager.RpcEndGame))]
+		public static class GameManagerRpcEndGamePatch
+		{
+			public static void Prefix(GameOverReason endReason)
+			{
+				if (GameModeTab == 1 || GameModeTab == 2)
+				{
+					bool w = true; bool d = false;
+					if (GameManager.Instance.DidHumansWin(endReason)) w = false;
+					if (endReason == GameOverReason.ImpostorDisconnect) d = true;
+					// Добавляем счётчик убийств к каждому предателю
+					string impsWithKills = "";
+					foreach (var kv in ClassicImpLines)
+						impsWithKills += $"\t{kv.Value}{KillsSuffix(kv.Key)}\n";
+					if (impsWithKills == "") impsWithKills = ImpsStr;
+					BuildChatWinText(impsWithKills, CrewStr, GM.Classic, w, d);
+				}
+			}
+		}
 		[HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnDisconnected))]
 		public static class OnDisconnectedPatch
 		{
@@ -838,7 +1428,17 @@ namespace MultiModeMod
 				endfromgame = false;
 			}
 		}
-		
+		[HarmonyPatch(typeof(GameData), nameof(GameData.HandleDisconnect), new Type[] { typeof(PlayerControl), typeof(DisconnectReasons) })]
+		public static class GameDataHandleDisconnectPatch
+		{
+			public static void Prefix(PlayerControl player)
+			{
+				if (GameModeTab == 10 && hitmanGameActive && player != null && AmongUsClient.Instance.AmHost)
+				{
+					HitmanRemovePlayer(player.PlayerId);
+				}
+			}
+		}
 		[HarmonyPatch(typeof(NetworkedPlayerInfo), nameof(NetworkedPlayerInfo.RpcSetTasks))]
 		public static class RpcSetTasksPatch
 		{
@@ -894,6 +1494,13 @@ namespace MultiModeMod
 		{
 			public static void Postfix(PlayerControl __instance, PlayerControl target, MurderResultFlags resultFlags)
 			{
+				// Счётчик убийств для Классики, Мини-игр, ФФА и Хитмана
+				if ((GameModeTab == 1 || GameModeTab == 2 || GameModeTab == 7 || GameModeTab == 10)
+					&& __instance != null && target != null && (resultFlags & MurderResultFlags.Succeeded) != 0)
+				{
+					KillCounts.TryGetValue(__instance.PlayerId, out int kc);
+					KillCounts[__instance.PlayerId] = kc + 1;
+				}
 				if (GameModeTab == 2)
 				{
 					if (MiniGameCloneActive)
@@ -928,11 +1535,21 @@ namespace MultiModeMod
 						}
 					}
 				}
-				if (__instance == null || target == null) return;
-				if (!IsFFAActive) return;
-				if (!__instance.Data.IsDead)
+				if (GameModeTab == 10 && hitmanGameActive && AmongUsClient.Instance.AmHost && target != null && (resultFlags & MurderResultFlags.Succeeded) != 0)
 				{
-					target.RpcSetRole(RoleTypes.CrewmateGhost, true);
+					if (!hitmanTargets.TryGetValue(__instance.PlayerId, out byte currentTarget)) return;
+					if (target.PlayerId == currentTarget)
+				{
+						// Верная цель: охотник забирает цель жертвы
+						HitmanRemovePlayer(target.PlayerId);
+					}
+					else
+					{
+						// Убит не тот: жертва выбывает, а убийца умирает
+						HitmanRemovePlayer(target.PlayerId);
+						__instance.RpcSetRole(RoleTypes.CrewmateGhost, true);
+						HitmanRemovePlayer(__instance.PlayerId);
+					}
 				}
 			}
 		}
@@ -941,11 +1558,6 @@ namespace MultiModeMod
 		{
 			public static bool Prefix(PlayerControl __instance, PlayerControl target, bool didSucceed)
 			{
-				if (!__instance.Data.IsDead && IsFFAActive)
-				{
-					target.RpcSetRole(RoleTypes.CrewmateGhost, true);
-					return false;
-				}
 				if (_zombieGameActive) return false;
 				return true;
 			}
@@ -953,17 +1565,19 @@ namespace MultiModeMod
 		[HarmonyPatch(typeof(IGameOptionsExtensions), nameof(IGameOptionsExtensions.GetAdjustedNumImpostors))]
 		public static class GetAdjustedNumImpostorsPatch
 		{
-			static void Postfix(ref int __result)
+			public static void Postfix(ref int __result)
 			{
 				if (GameModeTab == 1 && MoreImpsMode)
 					__result = impcount;
 			}
 		}
 		[HarmonyPatch(typeof(RoleManager), nameof(RoleManager.SelectRoles))]
-        public static class DisableRoleAssignPatch
+        public static class RoleManagerSelectRolesPatch
         {
             public static bool Prefix()
             {
+				KillCounts.Clear();
+				ClassicImpLines.Clear();
 				if (GameModeTab == 4 || GameModeTab == 5 || GameModeTab == 6 || GameModeTab == 8 || GameModeTab == 9)
 				{
 					foreach (PlayerControl p in PlayerControl.AllPlayerControls)
@@ -972,28 +1586,6 @@ namespace MultiModeMod
 					}
 					return false;
 				}
-				/* if (GameModeTab == 1 && MoreImpsMode)
-				{
-					var players = PlayerControl.AllPlayerControls;
-
-					System.Random random = new();
-
-					for (int i = players.Count - 1; i > 0; i--)
-					{
-						int j = random.Next(i + 1);
-						(players[i], players[j]) = (players[j], players[i]);
-					}
-
-					int impostorCount = Math.Min(impcount, players.Count);
-
-					for (int i = 0; i < players.Count; i++)
-					{
-						players[i].RpcSetRole(
-							i < impostorCount ? RoleTypes.Impostor : RoleTypes.Crewmate,
-							false);
-					}
-					return false;
-				} */
 				if (GameModeTab == 7)
 				{
 					IsFFAActive = true;
@@ -1013,7 +1605,69 @@ namespace MultiModeMod
 					}
 					return false;
 				}
+				if (GameModeTab == 10)
+				{
+					hitmanTargets.Clear();
+					hitmanGameActive = true;
+					Coroutines.Instance.CoFFAModeStart();
+					BatchedMessage batch = new BatchedMessage();
+					foreach (PlayerControl p in PlayerControl.AllPlayerControls)
+					{
+						batch.QueueSetColor(p, 10);
+					}
+					batch.FinishBatch();
+					List<byte> players = PlayerControl.AllPlayerControls.ToArray().Select(p => p.PlayerId).ToList();
+					players = players.OrderBy(x => UnityEngine.Random.value).ToList();
+					for (int i = 0; i < players.Count; i++)
+					{
+						hitmanTargets[players[i]] = players[(i + 1) % players.Count];
+						var newRed = GameData.Instance.GetPlayerById(players[(i + 1) % players.Count]);
+						var Hunter = GameData.Instance.GetPlayerById(players[i]);
+						if (newRed != null && Hunter != null) {
+							BatchedMessage batch1 = new BatchedMessage(Hunter.ClientId);
+							batch1.QueueSetColor(newRed.Object, 0);
+							batch1.FinishBatch();
+						}
+					}
+					return false;
+				}
 				return true;
+			}
+			
+			public static void Postfix()
+			{
+				ImpsStr = "";
+				CrewStr = "";
+				ClassicImpLines.Clear();
+				foreach (var p in PlayerControl.AllPlayerControls)
+				{
+					string strRole = p.Data.Role.Role switch
+					{
+						RoleTypes.Crewmate => "Мирн",
+						RoleTypes.Impostor => "Пред",
+						RoleTypes.Scientist => "Уч",
+						RoleTypes.Engineer => "Инж",
+						RoleTypes.GuardianAngel => "Ангел",
+						RoleTypes.Shapeshifter => "Морф",
+						RoleTypes.CrewmateGhost => "Гост",
+						RoleTypes.ImpostorGhost => "Гост",
+						RoleTypes.Noisemaker => "Паник",
+						RoleTypes.Phantom => "Фант",
+						RoleTypes.Tracker => "След",
+						RoleTypes.Detective => "Дек",
+						RoleTypes.Viper => "Гадюк",
+						RoleTypes.Judge => "Судья",
+						RoleTypes.SpiritGuide => "Инф",
+						_ => "?"
+					};
+					if (p.Data.Role.IsImpostor)
+					{
+						ImpsStr += $"\t{p.Data.PlayerName} ({strRole})\n";
+						ClassicImpLines.Add(new KeyValuePair<byte, string>(p.PlayerId, $"{p.Data.PlayerName} ({strRole})"));
+					}
+					else
+						CrewStr += $"\t{p.Data.PlayerName} ({strRole})\n";
+				}
 			}
 		}
 		
@@ -1028,6 +1682,7 @@ namespace MultiModeMod
 				{
 					MultiModePlugin.NeedToResetLobby = true;
 					MultiModePlugin.ResetTimer = 0f;
+					nextSendTime = 15f;
 				}
 			}
 		}
@@ -1170,13 +1825,24 @@ namespace MultiModeMod
 				{
 					Coroutines.Instance.CoRoomRushStart();
 				}
+				else if (GameModeTab == 10)
+				{
+					hitmanGameActive = true;
+					hitmanMatchId++;
+					Coroutines.Instance.CoHitmanStart();
+					/* IGameOptions privateOptions = MultiModePlugin.CustomNetworkHelper.CreateCloneOptions(GameManager.Instance.LogicOptions.currentGameOptions);
+					privateOptions.SetFloat(FloatOptionNames.ProtectionDurationSeconds, 2.99f);
+					privateOptions.SetBool(BoolOptionNames.ImpostorsCanSeeProtect, true);
+					if (privateOptions.GetFloat(FloatOptionNames.KillCooldown) <= 6.5f) privateOptions.SetFloat(FloatOptionNames.KillCooldown, 6.5f);
+					MultiModePlugin.CustomNetworkHelper.SendPrivateOptions(privateOptions, PlayerControl.LocalPlayer.OwnerId); */
+				}
 			}
 		}
 
         // Логика зомби-режима
 		private static void UpdateZombieMode()
 		{
-			if (!_zombieGameActive) return;
+			if (!_zombieGameActive || !GameManager.Instance || !GameManager.Instance.GameHasStarted) return;
 			
 			// 1. Проверка на выход сохраненного преда в любой момент игры
 			if (_savedImpostorId != -1 && !_patientZeroSpawned)
@@ -1187,7 +1853,7 @@ namespace MultiModeMod
 				{
 					_zombieGameActive = false;
 					UnityEngine.Debug.Log("[MMPuL] Нулевой пациент вышел из игры.");
-					GameManager.Instance.RpcEndGame(GameOverReason.ImpostorDisconnect, false);
+					Coroutines.Instance.CoEndGameStart(false, GM.Zombie, 3f, true);
 					return;
 				}
 			}
@@ -1195,9 +1861,10 @@ namespace MultiModeMod
 			if (!_patientZeroSpawned)
 			{
 				_zombieTimer += Time.deltaTime;
-
+				byte mapId = GameManager.Instance.LogicOptions.MapId;
+				bool SpawnImmediately = ZombieSpawnImmediately && mapId != 4;
 				// 2. АКТИВАЦИЯ ЗОМБИ: Через 25 секунд превращаем его в Нулевого Пациента
-				if (_zombieTimer >= 25f)
+				if (_zombieTimer >= 25f || SpawnImmediately)
 				{
 					// Если мы успешно запомнили импостора на старте
 					if (_savedImpostorId != -1)
@@ -1205,7 +1872,16 @@ namespace MultiModeMod
 						var p = GameData.Instance.GetPlayerById((byte)_savedImpostorId);
 						if (p != null && p.Object != null)
 						{
-							// Он уже Crewmate благодаря коду выше, так что просто красим его
+							if (ZombieSpawnImmediately) {
+								switch (mapId)
+								{
+									case 0:
+									case 3: p.Object.MyPhysics.RpcBootFromVent(9); break;
+									case 1: p.Object.MyPhysics.RpcBootFromVent(3); break;
+									case 2: p.Object.MyPhysics.RpcBootFromVent(5); break;
+									case 5: p.Object.MyPhysics.RpcBootFromVent(2); break;
+								}
+							}
 							SetPlayerColorSecure(p.Object, 2); // Нулевой пациент стал зеленым зомби
 							_patientZeroSpawned = true;
 							UnityEngine.Debug.Log($"[MMPuL] {p.PlayerName} стал Нулевым Пациентом.");
@@ -1250,7 +1926,7 @@ namespace MultiModeMod
 			{
 				_zombieGameActive = false;
 				UnityEngine.Debug.Log("[MMPuL] Все зомби вышли из игры.");
-				GameManager.Instance.RpcEndGame(GameOverReason.ImpostorDisconnect, false);
+				Coroutines.Instance.CoEndGameStart(false, GM.Zombie, 3f, true);
 				return;
 			}
 			// Отсчет времени идет только после спавна зомби
@@ -1301,14 +1977,8 @@ namespace MultiModeMod
 			{
 				_zombieGameActive = false;
 				UnityEngine.Debug.Log("[MMPuL] Зомби всех заразили");
-				
-				foreach (var p in players)
-                {
-                    if (p != null && p.Object != null && !p.IsDead && !p.Role.IsImpostor)
-                    {
-						Coroutines.Instance.CoEndGameStart(true, GM.Zombie);
-                    }
-                }
+				Coroutines.Instance.CoEndGameStart(true, GM.Zombie);
+				return;
 			}
 		}
 		private static void UpdateMiniGamesMode()
@@ -1493,13 +2163,6 @@ namespace MultiModeMod
 		{
 			if (!_freezeTagGameActive) return;
 			if (HudManager.Instance.IsIntroDisplayed) return;
-			// Защита: Если игра запущена не в Прятках, мгновенно выключаем режим во избежание киков античита
-			var currentOptions = GameManager.Instance.LogicOptions.currentGameOptions;
-			if (currentOptions.GameMode != GameModes.HideNSeek && currentOptions.GameMode != GameModes.SeekFools)
-			{
-				_freezeTagGameActive = false;
-				return;
-			}
 
 			_freezeTagGlobalTimer += Time.deltaTime;
 
@@ -1528,6 +2191,7 @@ namespace MultiModeMod
 						pool.RemoveAt(randIndex);
 
 						SetPlayerColorSecure(pickedTagger, 0); // Красный цвет
+						PlayerCooldowns[pickedTagger.PlayerId] = 5f; // Кулдаун на салку
 						UnityEngine.Debug.Log($"[MMPuL] Игрок {pickedTagger.Data.PlayerName} стал Салкой.");
 					}
 
@@ -1552,7 +2216,36 @@ namespace MultiModeMod
 			}
 
 			var allPlayers = GameData.Instance.AllPlayers;
+			
+			// Проверяем, остались ли живые салки
+			bool activeTaggersLeft = false;
 
+			for (int i = 0; i < allPlayers.Count; i++)
+			{
+				var p = allPlayers[i];
+
+				if (p == null || p.Object == null || p.IsDead || p.Disconnected)
+					continue;
+
+				if (TaggerIds.Contains(p.PlayerId))
+				{
+					activeTaggersLeft = true;
+					break;
+				}
+			}
+
+			// Если все салки вышли или погибли — побеждают мирные
+			if (!activeTaggersLeft && _freezeTagStarted)
+			{
+				_freezeTagGameActive = false;
+
+				UnityEngine.Debug.Log("[MMPuL] Все салки вышли из игры, мирные победили.");
+
+				Coroutines.Instance.CoEndGameStart(false, GM.FreezeTag);
+				return;
+			}
+			
+			
 			// 2. ТИК ТАЙМЕРОВ КУЛДАУНОВ ИГРОКОВ
 			for (int i = 0; i < allPlayers.Count; i++)
 			{
@@ -1588,11 +2281,17 @@ namespace MultiModeMod
 						UnityEngine.Debug.Log($"[MMPuL] {p.PlayerName} замерз насмерть.");
 
 						p.Object.RpcSetRole(RoleTypes.CrewmateGhost, true);
+						if (p.Object == PlayerControl.LocalPlayer) {
+							GameManager.Instance.LogicOptions.currentGameOptions.SetFloat(FloatOptionNames.PlayerSpeedMod, 3f); }
+						else {
+							IGameOptions privateOptions = CustomNetworkHelper.CreateCloneOptions(GameManager.Instance.LogicOptions.currentGameOptions);
+							privateOptions.SetFloat(FloatOptionNames.PlayerSpeedMod, 3f);
+							CustomNetworkHelper.SendPrivateOptions(privateOptions, p.Object.OwnerId); }
 						FrozenTimers.Remove(pid);
 						continue;
 					}
 				}
-				else if (color == 11 && !TaggerIds.Contains(pid))
+				else if (color == 11 && !TaggerIds.Contains(pid) && !p.Disconnected)
 				{
 					// Нашли хотя бы одного активного живого мирного игрока
 					activeCrewmatesLeft = true;
@@ -1641,6 +2340,7 @@ namespace MultiModeMod
 							{
 								SetPlayerColorSecure(crew.Object, 10); // Превращаем в ледышку (Голубой)
 								PlayerCooldowns[tagger.PlayerId] = TaggerFreezeCooldown; // Кулдаун на салку
+								PlayerCooldowns[crew.PlayerId] = 9999f; // Блокируем замороженного намертво
 								FrozenTimers[crew.PlayerId] = 0f; // Сбрасываем таймер жизни во льду
 								UnityEngine.Debug.Log($"[MMPuL] {tagger.PlayerName} заморозил {crew.PlayerName}");
 							}
@@ -1665,9 +2365,11 @@ namespace MultiModeMod
 							if (cd <= 0f)
 							{
 								SetPlayerColorSecure(frozen.Object, 11); // Размораживаем (обратно в Лайм)
-								PlayerCooldowns[helper.PlayerId] = CrewUnfreezeCooldown; // Кулдаун спасителю
+								PlayerCooldowns[helper.PlayerId] = CrewUnfreezeCooldown; // Спасителю — стандартный кулдаун
+								PlayerCooldowns[frozen.PlayerId] = CrewUnfreezeCooldown;
 								FrozenTimers.Remove(frozen.PlayerId); // Удаляем из списка замерзающих
 								UnityEngine.Debug.Log($"[MMPuL] {helper.PlayerName} разморозил {frozen.PlayerName}");
+								break;
 							}
 						}
 					}
@@ -2131,7 +2833,7 @@ namespace MultiModeMod
 					}
 					else if (colorId == 10) // Заморожен (Голубой) -> Ставим скорость в 0.0
 					{
-						targetSpeed = 0.0f;
+						targetSpeed = 0.1e-10f;
 					}
 					else if (colorId == 11) // Обычный активный мирный (Лаймовый)
 					{
@@ -2163,7 +2865,7 @@ namespace MultiModeMod
 					}
 					else if (colorId == 5)
 					{
-						targetSpeed = 0.0f;
+						targetSpeed = 0.1e-10f;
 					}
 					else if (colorId == 6)
 					{
@@ -2202,7 +2904,7 @@ namespace MultiModeMod
 				{
 					return false;     // Пропускаем оригинальный метод
 				}
-				if (GameModeTab == 7)
+				if (GameModeTab == 7 || GameModeTab == 10)
 				{
 					int alivePlayers = 0;
 
@@ -2218,7 +2920,8 @@ namespace MultiModeMod
 					}
 					if (alivePlayers <= 1)
 					{
-						Coroutines.Instance.CoEndGameStart(true, GM.FFA);
+						if (GameModeTab == 7) Coroutines.Instance.CoEndGameStart(true, GM.FFA);
+						else if (GameModeTab == 10) Coroutines.Instance.CoEndGameStart(true, GM.Hitman, 2f);
 						return false;
 					}
 				}
@@ -2236,7 +2939,7 @@ namespace MultiModeMod
 				{
 					return false;     // Пропускаем оригинальный метод
 				}
-				if (GameModeTab == 7)
+				if (GameModeTab == 7 || GameModeTab == 10)
 				{
 					int alivePlayers = 0;
 
@@ -2252,7 +2955,8 @@ namespace MultiModeMod
 					}
 					if (alivePlayers <= 1)
 					{
-						Coroutines.Instance.CoEndGameStart(true, GM.FFA);
+						if (GameModeTab == 7) Coroutines.Instance.CoEndGameStart(true, GM.FFA);
+						else if (GameModeTab == 10) Coroutines.Instance.CoEndGameStart(true, GM.Hitman, 2f);
 						return false;
 					}
 				}
@@ -2276,7 +2980,7 @@ namespace MultiModeMod
 					Coroutines.Instance.CoSSPartyGhostBackStart();
 				}
 				// Если идет кастомная мини-игра, нажатие на Report просто игнорируется
-				if (MiniGameSchoolActive || MiniGameCloneActive || GameModeTab == 3 || GameModeTab == 4 || GameModeTab == 5 || GameModeTab == 6 || GameModeTab == 7 || GameModeTab == 8 || GameModeTab == 9)
+				if (MiniGameSchoolActive || MiniGameCloneActive || GameModeTab == 3 || GameModeTab == 4 || GameModeTab == 5 || GameModeTab == 6 || GameModeTab == 7 || GameModeTab == 8 || GameModeTab == 9 || GameModeTab == 10)
 				{
 					return false; // Запретить репорт
 				}
@@ -2429,15 +3133,59 @@ namespace MultiModeMod
 			{
 				if (!AmongUsClient.Instance.AmHost) return;
 				if (string.IsNullOrWhiteSpace(chatText)) return;
-				if (!chatText.StartsWith("/color ", StringComparison.OrdinalIgnoreCase)) return;
-				string[] args = chatText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-				if (args.Length < 2) return;
-				if (!ColorHelper.TryGetColor(args[1], out byte colorId)) return;
-				if (!LobbyBehaviour.Instance) return;
-				if (!AllowColorCommand) {if (sourcePlayer != PlayerControl.LocalPlayer) return;}
-				if (!AllowColorFortegreen && colorId == 18) {if (sourcePlayer != PlayerControl.LocalPlayer) return;}
-				sourcePlayer.RpcSetColor(colorId);
-				UnityEngine.Debug.Log($"[MMPuL] {sourcePlayer.Data.PlayerName} новый цвет {colorId}");
+
+				string[] args = chatText.Split(
+					' ',
+					StringSplitOptions.RemoveEmptyEntries
+				);
+
+				if (args.Length == 0) return;
+
+				switch (args[0].ToLowerInvariant())
+				{
+					case ".цвет":
+					case ".colour":
+					case ".color":
+					case "/цвет":
+					case "/colour":
+					case "/color":
+						if (args.Length < 2) return;
+						if (!LobbyBehaviour.Instance) return;
+						if (!ColorHelper.TryGetColor(args[1], out byte colorId)) return;
+						if (!AllowColorCommand && sourcePlayer != PlayerControl.LocalPlayer) return;
+						if (!AllowColorFortegreen && colorId == 18 && sourcePlayer != PlayerControl.LocalPlayer) return;
+						sourcePlayer.RpcSetColor(colorId);
+						UnityEngine.Debug.Log($"[MMPuL] {sourcePlayer.Data.PlayerName} новый цвет {colorId}");
+						break;
+
+					case "/larp":
+						if (sourcePlayer != PlayerControl.LocalPlayer) return;
+						System.Random random = new System.Random();
+						PlayerControl.LocalPlayer.RpcSendChat($"⚠Офигеть ✓ вы ☞ ларп ♼ на ☀ {(int)(Math.Pow(random.NextDouble(), 2) * 1001)}% ★ ЭТО ☂ ПРОСТО ✂ БЕЗУМИЕ!!! 〄");
+						break;
+				}
+			}
+		}
+		[HarmonyPatch(typeof(ChatController), nameof(ChatController.SendChat))]
+		public static class ChatCommand
+		{
+			public static bool Prefix(ChatController __instance)
+			{
+				string text = __instance.freeChatField.textArea.text;
+				
+				string[] args = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+				if (args.Length == 0) return true;
+
+				switch (args[0].ToLowerInvariant())
+				{
+					case ".помощь": case ".хелп": case ".help": case "/помощь": case "/хелп": case "/help":
+						__instance.freeChatField.textArea.Clear();
+						__instance.timeSinceLastMessage = 0f;
+						__instance.AddChat(PlayerControl.LocalPlayer, "<size=2.5><#F00>ЭТО СООБЩЕНИЕ ВИДИТЕ ТОЛЬКО ВЫ</size>\n\n<#A63BFF>/help - список всех команд (команда доступна только вам)\n\n/color {цвет} - окрасит вас в выбранный цвет\n\n/larp = показывает процент того на сколько вы ларп (доступно только вам)");
+						return false;
+				}
+				return true;
 			}
 		}
 		[HarmonyPatch(typeof(IntroCutscene), nameof(IntroCutscene.BeginCrewmate))]
@@ -2493,6 +3241,11 @@ namespace MultiModeMod
 				case 9:
 					__instance.TeamTitle.text = "<size=10>Забег На Скорость</size>";
 					color = new Color(1f, 0.8f, 0.8f);
+					break;
+				
+				case 10:
+					__instance.TeamTitle.text = "Хитман";
+					color = new Color(0.5f, 0.5f, 0.5f);
 					break;
 
 				default:
@@ -2629,15 +3382,18 @@ namespace MultiModeMod
 			p.MyPhysics.RpcBootFromVent(ventId);
 		}
 		public bool IsEndingGame { get; private set; }
-		public void CoEndGameStart(bool teamwin = false, MultiModePlugin.GM gm = MultiModePlugin.GM.Classic, float waitsec = 1f)
+		public void CoEndGameStart(bool teamwin = false, MultiModePlugin.GM gm = MultiModePlugin.GM.Classic, float waitsec = 1f, bool discon = false)
 		{
 			if (IsEndingGame) return;
 			IsEndingGame = true;
-			StartCoroutine(CoEndGame(teamwin, gm, waitsec).WrapToIl2Cpp());
+			StartCoroutine(CoEndGame(teamwin, gm, waitsec, discon).WrapToIl2Cpp());
 		}
-		private IEnumerator CoEndGame(bool teamwin = false, MultiModePlugin.GM gm = MultiModePlugin.GM.Classic, float waitsec = 1f)
+		private IEnumerator CoEndGame(bool teamwin = false, MultiModePlugin.GM gm = MultiModePlugin.GM.Classic, float waitsec = 1f, bool discon = false)
 		{
 			yield return new WaitForSeconds(0.2f);
+			string impP = "";
+			string crwP = "";
+			MultiModePlugin.ChatWinText = "";
 			if (gm == MultiModePlugin.GM.Zombie)
 			{
 				var tc = MultiModePlugin.TrackedColors;
@@ -2647,10 +3403,14 @@ namespace MultiModeMod
 					if (player == null || player.Data == null) continue;
 					if (!tc.TryGetValue(player.PlayerId, out int colorId))
 						continue;
-					if (colorId == 2)
+					if (colorId == 2) {
 						batch.QueueSetRole(player, RoleTypes.ImpostorGhost, true);
-					else
+						impP += $"\t{player.Data.PlayerName}\n";
+					}
+					else {
 						batch.QueueSetRole(player, RoleTypes.CrewmateGhost, true);
+						crwP += $"\t{player.Data.PlayerName}\n";
+					}
 				}
 				batch.FinishBatch();
 			}
@@ -2660,9 +3420,14 @@ namespace MultiModeMod
 				foreach(PlayerControl player in PlayerControl.AllPlayerControls)
 				{
 					if (player == null || player.Data == null) continue;
-					if (player.Data.IsDead)
+					if (player.Data.IsDead) {
 						batch.QueueSetRole(player, RoleTypes.CrewmateGhost, true);
-					else batch.QueueSetRole(player, RoleTypes.ImpostorGhost, true);
+						crwP += $"\t{player.Data.PlayerName}\n";
+					}
+					else {
+						batch.QueueSetRole(player, RoleTypes.ImpostorGhost, true);
+						impP += $"\t{player.Data.PlayerName}\n";
+					}
 				}
 				batch.FinishBatch();
 			}
@@ -2675,10 +3440,14 @@ namespace MultiModeMod
 					if (player == null || player.Data == null) continue;
 					if (!tc.TryGetValue(player.PlayerId, out int colorId))
 						continue;
-					if (colorId == 0)
+					if (colorId == 0) {
 						batch.QueueSetRole(player, RoleTypes.ImpostorGhost, true);
-					else
+						impP += $"\t{player.Data.PlayerName}\n";
+					}
+					else {
 						batch.QueueSetRole(player, RoleTypes.CrewmateGhost, true);
+						crwP += $"\t{player.Data.PlayerName}\n";
+					}
 				}
 				batch.FinishBatch();
 			}
@@ -2691,10 +3460,14 @@ namespace MultiModeMod
 					if (player == null || player.Data == null) continue;
 					if (!tc.TryGetValue(player.PlayerId, out int colorId))
 						continue;
-					if (colorId == 10)
+					if (colorId == 10) {
 						batch.QueueSetRole(player, RoleTypes.ImpostorGhost, true);
-					else
+						impP += $"\t{player.Data.PlayerName}\n";
+					}
+					else {
 						batch.QueueSetRole(player, RoleTypes.CrewmateGhost, true);
+						crwP += $"\t{player.Data.PlayerName}\n";
+					}
 				}
 				batch.FinishBatch();
 			}
@@ -2705,10 +3478,14 @@ namespace MultiModeMod
 				{
 					if (player == null || player.Data == null) continue;
 					
-					if (!player.Data.IsDead)
+					if (!player.Data.IsDead) {
 						batch.QueueSetRole(player, RoleTypes.ImpostorGhost, true);
-					else
+						impP += $"\t{player.Data.PlayerName}{MultiModePlugin.KillsSuffix(player.PlayerId)}\n";
+					}
+					else {
 						batch.QueueSetRole(player, RoleTypes.CrewmateGhost, true);
+						crwP += $"\t{player.Data.PlayerName}{MultiModePlugin.KillsSuffix(player.PlayerId)}\n";
+					}
 				}
 				batch.FinishBatch();
 			}
@@ -2721,35 +3498,74 @@ namespace MultiModeMod
 					if (player == null || player.Data == null) continue;
 					if (!tc.TryGetValue(player.PlayerId, out int colorId))
 						continue;
-					if (colorId == 1)
+					if (colorId == 1) {
 						batch.QueueSetRole(player, RoleTypes.ImpostorGhost, true);
-					else
+						impP += $"\t{player.Data.PlayerName}\n";
+					}
+					else {
 						batch.QueueSetRole(player, RoleTypes.CrewmateGhost, true);
+						crwP += $"\t{player.Data.PlayerName}\n";
+					}
 				}
 				batch.FinishBatch();
 			}
 			if (gm == MultiModePlugin.GM.RoomRush)
 			{
 				BatchedMessage batch = new BatchedMessage();
-				foreach(PlayerControl player in ActivePlayers)
+				foreach(PlayerControl player in PlayerControl.AllPlayerControls)
 				{
 					if (player == null || player.Data == null) continue;
-					batch.QueueSetRole(player, RoleTypes.ImpostorGhost, true);
+					if (!player.Data.IsDead && ActivePlayers.Contains(player)) {
+						batch.QueueSetRole(player, RoleTypes.ImpostorGhost, true);
+						impP += $"\t{player.Data.PlayerName}\n";
+					}
+					else {
+						batch.QueueSetRole(player, RoleTypes.CrewmateGhost, true);
+						crwP += $"\t{player.Data.PlayerName}\n";
+					}
 				}
 				batch.FinishBatch();
 			}
-			yield return new WaitForSeconds(waitsec);
-			if (teamwin)
+			if (gm == MultiModePlugin.GM.Hitman)
 			{
-				UnityEngine.Debug.Log($"[MMPuL] CoEndGame Победа предателей");
-				if (GameOptionsManager.Instance.CurrentGameOptions.GameMode == GameModes.HideNSeek) GameManager.Instance.RpcEndGame(GameOverReason.HideAndSeek_ImpostorsByKills, false);
-				else GameManager.Instance.RpcEndGame(GameOverReason.ImpostorsByKill, false);
+				MultiModePlugin.hitmanGameActive = false;
+				BatchedMessage batch = new BatchedMessage();
+				foreach(PlayerControl player in PlayerControl.AllPlayerControls)
+				{
+					if (player == null || player.Data == null) continue;
+					
+					if (!player.Data.IsDead) {
+						batch.QueueSetRole(player, RoleTypes.ImpostorGhost, true);
+						impP += $"\t{player.Data.PlayerName}{MultiModePlugin.KillsSuffix(player.PlayerId)}\n";
+					}
+					else {
+						batch.QueueSetRole(player, RoleTypes.CrewmateGhost, true);
+						crwP += $"\t{player.Data.PlayerName}{MultiModePlugin.KillsSuffix(player.PlayerId)}\n";
+					}
+				}
+				batch.FinishBatch();
+			}
+			MultiModePlugin.BuildChatWinText(impP, crwP, gm, teamwin, discon);
+			yield return new WaitForSeconds(waitsec);
+			if (!discon)
+			{
+				if (teamwin)
+				{
+					UnityEngine.Debug.Log($"[MMPuL] CoEndGame Победа предателей");
+					if (GameOptionsManager.Instance.CurrentGameOptions.GameMode == GameModes.HideNSeek) GameManager.Instance.RpcEndGame(GameOverReason.HideAndSeek_ImpostorsByKills, false);
+					else GameManager.Instance.RpcEndGame(GameOverReason.ImpostorsByKill, false);
+				}
+				else
+				{
+					UnityEngine.Debug.Log($"[MMPuL] CoEndGame Победа мирных");
+					if (GameOptionsManager.Instance.CurrentGameOptions.GameMode == GameModes.HideNSeek) GameManager.Instance.RpcEndGame(GameOverReason.HideAndSeek_CrewmatesByTimer, false);
+					else GameManager.Instance.RpcEndGame(GameOverReason.CrewmatesByTask, false);
+				}
 			}
 			else
 			{
-				UnityEngine.Debug.Log($"[MMPuL] CoEndGame Победа мирных");
-				if (GameOptionsManager.Instance.CurrentGameOptions.GameMode == GameModes.HideNSeek) GameManager.Instance.RpcEndGame(GameOverReason.HideAndSeek_CrewmatesByTimer, false);
-				else GameManager.Instance.RpcEndGame(GameOverReason.CrewmatesByTask, false);
+				UnityEngine.Debug.Log($"[MMPuL] CoEndGame Дисконнект");
+				GameManager.Instance.RpcEndGame(GameOverReason.ImpostorDisconnect, false);
 			}
 			IsEndingGame = false;
 		}
@@ -2992,6 +3808,10 @@ namespace MultiModeMod
 
 				yield return Effects.Wait(0.05f);
 			}
+			
+			BatchedMessage batch1 = new BatchedMessage();
+			foreach(PlayerControl player in PlayerControl.AllPlayerControls) batch1.QueueSetRole(player, RoleTypes.Impostor, false);
+			batch1.FinishBatch();
 		}
 		
 		public void CoClearTaskStart(NetworkedPlayerInfo p)
@@ -3008,6 +3828,45 @@ namespace MultiModeMod
 			UnityEngine.Debug.Log($"[MMPuL] Задания очищены для {p.PlayerName}");
 		}
 		
+		public void CoHitmanStart()
+		{
+			StartCoroutine(CoHitman().WrapToIl2Cpp());
+		}
+		private IEnumerator CoHitman()
+		{
+			float matchDuration = MultiModePlugin.hitmanMatchDuration;
+			int myMatchId = MultiModePlugin.hitmanMatchId;
+			yield return new WaitForSeconds(5f);
+			while (HudManager.Instance != null && HudManager.Instance.IsIntroDisplayed) yield return null;
+			float startTime = Time.time;
+			while (MultiModePlugin.hitmanGameActive)
+			{
+				// Матч закончился/начался новый — старый таймер должен умереть
+				if (myMatchId != MultiModePlugin.hitmanMatchId || ShipStatus.Instance == null || AmongUsClient.Instance.GameState != AmongUsClient.GameStates.Started) yield break;
+				if (Time.time - startTime >= matchDuration)
+				{
+					MultiModePlugin.hitmanGameActive = false;
+					CoEndGameStart(true, MultiModePlugin.GM.Hitman, 2f, true);
+					yield break;
+				}
+				/* foreach (var p in PlayerControl.AllPlayerControls)
+				{
+					if (p.Data.IsDead || p.Data.Disconnected) continue;
+					
+					if (MultiModePlugin.hitmanTargets.TryGetValue(p.PlayerId, out byte Target))
+					{
+						BatchedMessage batch = new BatchedMessage(p.Data.ClientId);
+						foreach (var p2 in PlayerControl.AllPlayerControls)
+						{
+							if (p2.Data.IsDead || p2.Data.Disconnected) continue;
+							if (p2.PlayerId != Target) batch.QueueProtectPlayer(PlayerControl.LocalPlayer, p2, 10);
+						}
+						batch.FinishBatch();
+					}
+				} */
+				yield return null;
+			}
+		}
 		// Храним очередь позиций для каждого игрока по его PlayerId
 		private static readonly Dictionary<byte, Queue<Vector2>> playerBuffers = new Dictionary<byte, Queue<Vector2>>();
 
@@ -3195,9 +4054,10 @@ namespace MultiModeMod
 		// Проверка, находится ли игрок в целевой комнате
 		private bool IsPlayerInTargetRoom(PlayerControl player, SystemTypes targetRoom)
 		{
+			if (player == null || player.Data == null) return false;
+			if (player.inVent || player.onLadder || player.inMovingPlat) return false;
 			Vector2 pos = GetPlayerPosition(player);
 			List<PlainShipRoom> rooms = RoomsAtPosition(pos);
-			if (player.inVent || player.onLadder || player.inMovingPlat) return false;
 			foreach (var room in rooms)
 			{
 				if (room != null && room.RoomId == targetRoom)
@@ -3215,17 +4075,20 @@ namespace MultiModeMod
 		private IEnumerator CoRoomRush()
 		{
 			yield return new WaitForSeconds(5f);
-			MultiModePlugin.RoomRushActive = true;
 			
 			// Ждём завершения интро
 			while (HudManager.Instance.IsIntroDisplayed)
 				yield return null;
+			
+			if (AmongUsClient.Instance.GameState != AmongUsClient.GameStates.Started) yield break;
+			MultiModePlugin.RoomRushActive = true;
 			
 			byte mapId = GameManager.Instance.LogicOptions.MapId;
 
 			if (!MapRoomTaskIds.ContainsKey(mapId))
 			{
 				UnityEngine.Debug.LogError($"[MMPuL] карта {mapId} не поддерживается");
+				MultiModePlugin.RoomRushActive = false;
 				yield break;
 			}
 
@@ -3245,7 +4108,7 @@ namespace MultiModeMod
 
 			// --- ФИЛЬТРАЦИЯ СТАРТОВОЙ КОМНАТЫ ---
 			SystemTypes? forbiddenFirstRoom = null;
-			if (mapId == 0) forbiddenFirstRoom = SystemTypes.Cafeteria;      // Skeld
+			if (mapId == 0 || mapId == 3) forbiddenFirstRoom = SystemTypes.Cafeteria; // Skeld / Dleks
 			else if (mapId == 1) forbiddenFirstRoom = SystemTypes.Launchpad; // Mira HQ
 			else if (mapId == 2) forbiddenFirstRoom = SystemTypes.Dropship;  // Polus
 
@@ -3256,6 +4119,7 @@ namespace MultiModeMod
 				currentTargetRoom = roomKeys[UnityEngine.Random.Range(0, roomKeys.Count)];
 			}
 			while (forbiddenFirstRoom.HasValue && currentTargetRoom == forbiddenFirstRoom.Value && roomKeys.Count > 1);
+			bool firstRound = true;
 
 			while (MultiModePlugin.RoomRushActive && AmongUsClient.Instance.GameState == AmongUsClient.GameStates.Started)
 			{
@@ -3270,7 +4134,11 @@ namespace MultiModeMod
 
 				// Выбираем новую случайную комнату, отличую от предыдущей (если есть выбор)
 				SystemTypes nextRoom = currentTargetRoom;
-				if (roomKeys.Count > 1)
+				if (firstRound)
+				{
+					firstRound = false; // первая комната уже выбрана с учётом запрета
+				}
+				else if (roomKeys.Count > 1)
 				{
 					do
 					{
@@ -3283,7 +4151,7 @@ namespace MultiModeMod
 
 				// Устанавливаем задание всем активным игрокам и красим их в голубой (10)
 				ClearTaskForRoomRush();
-				yield return new WaitForSeconds(0.12f);
+				yield return new WaitForSeconds(0.25f);
 				SetTaskForRoomRush(new byte[] { taskId });
 
 				List<PlayerControl> reachedPlayers = new List<PlayerControl>();
@@ -3303,6 +4171,7 @@ namespace MultiModeMod
 
 						if (player == null || player.Data == null || player.Data.IsDead || player.Data.Disconnected)
 						{
+							reachedPlayers.Remove(player);
 							ActivePlayers.RemoveAt(i);
 							continue;
 						}
@@ -3334,12 +4203,19 @@ namespace MultiModeMod
 					}
 
 					// Раунд завершается досрочно ТОЛЬКО если все спасительные места заняты И все эти игроки прямо сейчас стоят в комнате
+					maxAllowedToSave = ActivePlayers.Count - 1;
 					if (reachedPlayers.Count >= maxAllowedToSave && maxAllowedToSave > 0)
 					{
 						yield return new WaitForSeconds(0.25f);
+						timer -= 0.25f;
 						
-						// Финальная перепроверка: если кто-то выбежал за эти 0.3 сек, раунд продолжается
-						if (reachedPlayers.Count >= maxAllowedToSave)
+						// Финальная перепроверка: реально проверяем позиции заново
+						bool allStillInRoom = reachedPlayers.Count >= maxAllowedToSave;
+						foreach (var rp in reachedPlayers)
+						{
+							if (!IsPlayerInTargetRoom(rp, currentTargetRoom)) { allStillInRoom = false; break; }
+						}
+						if (allStillInRoom)
 						{
 							break;
 						}
@@ -3365,11 +4241,16 @@ namespace MultiModeMod
 				}
 
 				// Обработка опоздавших (смерть)
-				foreach (var player in failedPlayers)
+				if (failedPlayers.Count > 0)
 				{
-					// Превращаем игрока в призрака / убиваем
-					player.RpcSetRole(RoleTypes.CrewmateGhost, false);
-					ActivePlayers.Remove(player);
+					BatchedMessage deathBatch = new BatchedMessage();
+					foreach (var player in failedPlayers)
+					{
+						// Превращаем игрока в призрака / убиваем
+						deathBatch.QueueSetRole(player, RoleTypes.CrewmateGhost, true);
+						ActivePlayers.Remove(player);
+					}
+					deathBatch.FinishBatch();
 				}
 
 				// Небольшая пауза между раундами
@@ -3382,6 +4263,8 @@ namespace MultiModeMod
 			// Очищаем от умерших перед подсчётом победы
 			ActivePlayers.RemoveAll(p => p == null || p.Data == null || p.Data.IsDead || p.Data.Disconnected);
 
+			if (AmongUsClient.Instance.GameState != AmongUsClient.GameStates.Started) yield break;
+
 			if (ActivePlayers.Count == 1) UnityEngine.Debug.Log($"[MMPuL] Победитель: {ActivePlayers[0].Data.PlayerName}");
 			else UnityEngine.Debug.Log("[MMPuL] Никто не выжил.");
 			Coroutines.Instance.CoEndGameStart(true, MultiModePlugin.GM.RoomRush);
@@ -3390,18 +4273,20 @@ namespace MultiModeMod
 	public class BatchedMessage
 	{
 		public MessageWriter writer;
-
+		public bool forAll;
 		public BatchedMessage(int targetClientId = -1)
 		{
 			writer = MessageWriter.Get(SendOption.Reliable);
 
 			if(targetClientId == -1)
 			{
+				forAll = true;
 				writer.StartMessage(InnerNet.Tags.GameData);
 				writer.Write(AmongUsClient.Instance.GameId);
 			}
 			else
 			{
+				forAll = false;
 				writer.StartMessage(InnerNet.Tags.GameDataTo);
 				writer.Write(AmongUsClient.Instance.GameId);
 				writer.WritePacked(targetClientId);
@@ -3444,12 +4329,33 @@ namespace MultiModeMod
 		
 		public void QueueSetColor(PlayerControl source, byte color)
 		{
-			source.SetColor(color);
+			if (forAll) source.SetColor(color);
+			
 			writer.StartMessage((byte)GameDataTypes.RpcFlag);
 			writer.WritePacked(source.NetId);
 			writer.Write((byte)RpcCalls.SetColor);
 			writer.Write(source.Data.NetId);
 			writer.Write(color);
+			writer.EndMessage();
+		}
+		
+		public void QueueSendChat(PlayerControl source, string text)
+		{
+			HudManager.Instance.Chat.AddChat(source, text, false);
+			writer.StartMessage((byte)GameDataTypes.RpcFlag);
+			writer.WritePacked(source.NetId);
+			writer.Write((byte)RpcCalls.SendChat);
+			writer.Write(text);
+			writer.EndMessage();
+		}
+		
+		public void QueueProtectPlayer(PlayerControl source, PlayerControl target, int colorId)
+		{
+			writer.StartMessage((byte)GameDataTypes.RpcFlag);
+			writer.WritePacked(source.NetId);
+			writer.Write((byte)RpcCalls.ProtectPlayer);
+			writer.WriteNetObject(target);
+			writer.Write(colorId);
 			writer.EndMessage();
 		}
 		
@@ -3497,4 +4403,300 @@ namespace MultiModeMod
 			return AliasMap.TryGetValue(input.Trim(), out colorId);
 		}
 	}
-}
+
+	public static class MMPuLConfig
+	{
+		private static readonly Dictionary<string, string> Data =
+			new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+		private static readonly object LockObject = new object();
+
+		public static string FolderPath { get; private set; }
+		public static string FilePath { get; private set; }
+
+		// Инициализация и загрузка файла
+		public static void Load()
+		{
+			lock (LockObject)
+			{
+				string modDirectory = Path.GetDirectoryName(
+					Assembly.GetExecutingAssembly().Location
+				);
+
+				FolderPath = Path.GetFullPath(
+					Path.Combine(modDirectory, "..", "..", "MMPuL")
+				);
+
+				FilePath = Path.Combine(FolderPath, "MMPuL.txt");
+
+				if (!Directory.Exists(FolderPath))
+					Directory.CreateDirectory(FolderPath);
+
+				if (!File.Exists(FilePath))
+					File.WriteAllText(FilePath, "", Encoding.UTF8);
+
+				Data.Clear();
+
+				string content = File.ReadAllText(FilePath, Encoding.UTF8);
+
+				foreach (string entry in SplitEntries(content))
+				{
+					int separator = FindSeparator(entry);
+
+					if (separator < 0)
+						continue;
+
+					string key = entry.Substring(0, separator).Trim();
+					string value = entry.Substring(separator + 1).Trim();
+
+					if (key.Length == 0)
+						continue;
+
+					Data[key] = value;
+				}
+			}
+		}
+
+		// Получение bool
+		public static bool GetBool(string key, bool defaultValue = false)
+		{
+			lock (LockObject)
+			{
+				if (!Data.TryGetValue(key, out string value))
+					return defaultValue;
+
+				if (bool.TryParse(value, out bool result))
+					return result;
+
+				return defaultValue;
+			}
+		}
+
+		// Получение int
+		public static int GetInt(string key, int defaultValue = 0)
+		{
+			lock (LockObject)
+			{
+				if (!Data.TryGetValue(key, out string value))
+					return defaultValue;
+
+				if (int.TryParse(value, NumberStyles.Integer,
+					CultureInfo.InvariantCulture, out int result))
+					return result;
+
+				return defaultValue;
+			}
+		}
+
+		// Получение float
+		public static float GetFloat(string key, float defaultValue = 0f)
+		{
+			lock (LockObject)
+			{
+				if (!Data.TryGetValue(key, out string value))
+					return defaultValue;
+
+				if (float.TryParse(value, NumberStyles.Float,
+					CultureInfo.InvariantCulture, out float result))
+					return result;
+
+				return defaultValue;
+			}
+		}
+
+		// Получение string
+		public static string GetString(string key, string defaultValue = "")
+		{
+			lock (LockObject)
+			{
+				if (!Data.TryGetValue(key, out string value))
+					return defaultValue;
+
+				return DecodeString(value);
+			}
+		}
+
+		// Установка значений
+		public static void SetBool(string key, bool value)
+		{
+			SetValue(key, value.ToString().ToLowerInvariant());
+		}
+
+		public static void SetInt(string key, int value)
+		{
+			SetValue(key, value.ToString(CultureInfo.InvariantCulture));
+		}
+
+		public static void SetFloat(string key, float value)
+		{
+			SetValue(key, value.ToString("R", CultureInfo.InvariantCulture));
+		}
+
+		public static void SetString(string key, string value)
+		{
+			SetValue(key, EncodeString(value ?? ""));
+		}
+
+		// Удаление настройки
+		public static void Remove(string key)
+		{
+			lock (LockObject)
+			{
+				Data.Remove(key);
+			}
+		}
+
+		// Сохранение всех значений в файл
+		public static void Save()
+		{
+			lock (LockObject)
+			{
+				StringBuilder builder = new StringBuilder();
+
+				foreach (var pair in Data)
+				{
+					builder.Append(pair.Key);
+					builder.Append('=');
+					builder.Append(pair.Value);
+					builder.Append(';');
+					builder.AppendLine();
+				}
+
+				File.WriteAllText(FilePath, builder.ToString(), Encoding.UTF8);
+			}
+		}
+
+		private static void SetValue(string key, string value)
+		{
+			if (string.IsNullOrWhiteSpace(key))
+				throw new ArgumentException("Config key cannot be empty.");
+
+			lock (LockObject)
+			{
+				Data[key] = value;
+			}
+		}
+
+		// Кодирование строк в кавычки
+		private static string EncodeString(string value)
+		{
+			return "\"" + value
+				.Replace("\\", "\\\\")
+				.Replace("\"", "\\\"")
+				.Replace(";", "\\;")
+				.Replace("=", "\\=") + "\"";
+		}
+
+		private static string DecodeString(string value)
+		{
+			if (value.Length < 2 || value[0] != '"' ||
+				value[value.Length - 1] != '"')
+				return value;
+
+			StringBuilder result = new StringBuilder();
+			bool escaped = false;
+
+			for (int i = 1; i < value.Length - 1; i++)
+			{
+				char c = value[i];
+
+				if (escaped)
+				{
+					result.Append(c);
+					escaped = false;
+				}
+				else if (c == '\\')
+				{
+					escaped = true;
+				}
+				else
+				{
+					result.Append(c);
+				}
+			}
+
+			if (escaped)
+				result.Append('\\');
+
+			return result.ToString();
+		}
+
+		// Разделение записей по ; вне кавычек
+		private static List<string> SplitEntries(string content)
+		{
+			List<string> entries = new List<string>();
+			StringBuilder current = new StringBuilder();
+
+			bool inQuotes = false;
+			bool escaped = false;
+
+			foreach (char c in content)
+			{
+				if (escaped)
+				{
+					current.Append(c);
+					escaped = false;
+					continue;
+				}
+
+				if (c == '\\')
+				{
+					current.Append(c);
+					escaped = true;
+					continue;
+				}
+
+				if (c == '"')
+					inQuotes = !inQuotes;
+
+				if (c == ';' && !inQuotes)
+				{
+					entries.Add(current.ToString());
+					current.Clear();
+				}
+				else
+				{
+					current.Append(c);
+				}
+			}
+
+			if (current.Length > 0)
+				entries.Add(current.ToString());
+
+			return entries;
+		}
+
+		// Поиск первого = вне кавычек
+		private static int FindSeparator(string entry)
+		{
+			bool inQuotes = false;
+			bool escaped = false;
+
+			for (int i = 0; i < entry.Length; i++)
+			{
+				char c = entry[i];
+
+				if (escaped)
+				{
+					escaped = false;
+					continue;
+				}
+
+				if (c == '\\')
+				{
+					escaped = true;
+					continue;
+				}
+
+				if (c == '"')
+					inQuotes = !inQuotes;
+
+				if (c == '=' && !inQuotes)
+					return i;
+			}
+
+			return -1;
+		}
+	}
+
+}
