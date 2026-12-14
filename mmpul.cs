@@ -7,7 +7,7 @@ using UnityEngine;
 using UnityEngine.AddressableAssets;
 using AmongUs.Data;
 using AmongUs.GameOptions;
-﻿using AmongUs.InnerNet.GameDataMessages;
+using AmongUs.InnerNet.GameDataMessages;
 using System;
 using System.Collections.Generic;
 using System.Collections;
@@ -23,7 +23,7 @@ using Il2CppInterop.Runtime.Injection;
 
 namespace MMPuL
 {
-    [BepInPlugin("MMPuL", "MMPuL", "1.11.0")]
+    [BepInPlugin("MMPuL", "MMPuL", "1.11.1")]
     public class MultiModePlugin : BasePlugin
     {
 		/*
@@ -44,12 +44,16 @@ namespace MMPuL
 			RoomRush,
 			Hitman,
 		}
-        public static int GameModeTab = 1;
+        public static byte GameModeTab = 1;
 		public static int SettingTab = 1;
-		public static string mmpulver = "1.11.0";
+		public static string mmpulver = "1.11.1"; public static byte mmpulverHue = 100; public static byte mmpulverHueLast = 100; public const byte mmpulverX = 1; public const byte mmpulverY = 11; public const byte mmpulverZ = 1; 
 		
         public static bool ShowMenu = true;
 		public static float alpha = 0.5f;
+		public static bool mobilebuttonHide = false;
+		public static float mobilebuttonOffset;
+		public static float mobilebuttonHeight;
+		public static float mobilebuttonSizeMulti;
 		public static float nextSendTime = 0f;
 		public static IGameOptions SavedLobbyOptionsBackup = null;
 		public static bool NeedToResetLobby = false;
@@ -63,16 +67,18 @@ namespace MMPuL
 		public static bool disabledChatWinText = false;
 		public static string ImpsStr = "";
 		public static string CrewStr = "";
-		// Счётчик убийств (Классика, Мини-игры, ФФА, Хитман): PlayerId -> кол-во убийств за матч
 		public static Dictionary<byte, int> KillCounts = new Dictionary<byte, int>();
-		// Предатели Классики/Мини-игр: PlayerId -> строка "Имя (Роль)"; убийства добавляются при формировании итогов
 		public static List<KeyValuePair<byte, string>> ClassicImpLines = new List<KeyValuePair<byte, string>>();
-		public static string KillsSuffix(byte id)
-		{
-			KillCounts.TryGetValue(id, out int k);
-			return $"—килы:{k}";
-		}
+		public static string KillsSuffix(byte id) {KillCounts.TryGetValue(id, out int k); return $"—килы:{k}";}
 		public static bool flipSkeld;
+		public static bool unlockmmpulverHue = false;
+		public static bool mobilebuttonRGB = false;
+		public static bool menuRgb = false;
+		public static bool menuRemoveBox = false;
+		
+		public static Dictionary<byte, uint> playerVersions = new();
+		public static uint PackVersion(byte hue, byte major, byte minor, byte patch) {return (uint)(hue | (major << 8) | (minor << 16) | (patch << 24));}
+		public static (byte hue, byte major, byte minor, byte patch) UnpackVersion(uint value) {return ((byte)value,(byte)(value >> 8),(byte)(value >> 16),(byte)(value >> 24));}
 		
 		private static byte[] savedTasks = null;
 		private static bool SameTasks = false;
@@ -196,6 +202,12 @@ namespace MMPuL
 		
 		// FFA
 		public static bool IsFFAActive = false;
+		public static bool IsTeamFFAActive = false;
+		public static int WinningTeamId = -1;
+		
+		public static bool teamFFA = false;
+		public static byte selectedTeamsFFA = 2;
+		public static Dictionary<byte, int> playerTeams = new Dictionary<byte, int>();
 		
 		// --- НАСТРОЙКИ COPS & ROBBERS ---
 		public static float CopsCatchDistance = 1.0f;
@@ -253,6 +265,8 @@ namespace MMPuL
         public static Dictionary<byte, int> TrackedColors = new Dictionary<byte, int>();
 		
 		public static ConfigEntry<string> knopkaDlyaOtkritiyaMenuMMPuL;
+		public static ConfigEntry<string> knopkaDlyaOtpravkiPravil;
+		public static ConfigEntry<string> knopkaDlyaOtpravkiNastroek;
 
         public override void Load()
         {
@@ -269,9 +283,17 @@ namespace MMPuL
 			obj.AddComponent<Coroutines>();
 			
 			knopkaDlyaOtkritiyaMenuMMPuL = Config.Bind("MMPuL",
-                                "Key",
+                                "MenuKey",
                                 "F3",
                                 "Кнопка для открытися меню MMPuL. Список всех доступных кнопок: https://docs.unity3d.com/Packages/com.unity.tiny@0.16/api/Unity.Tiny.Input.KeyCode.html");
+			knopkaDlyaOtpravkiPravil = Config.Bind("MMPuL",
+                                "RulesKey",
+                                "F1",
+                                "Кнопка для отправки правил выбранного режима в чат. Список всех доступных кнопок: https://docs.unity3d.com/Packages/com.unity.tiny@0.16/api/Unity.Tiny.Input.KeyCode.html");
+			knopkaDlyaOtpravkiNastroek = Config.Bind("MMPuL",
+                                "SettingsKey",
+                                "F2",
+                                "Кнопка для отправки настроек выбранного режима в чат. Список всех доступных кнопок: https://docs.unity3d.com/Packages/com.unity.tiny@0.16/api/Unity.Tiny.Input.KeyCode.html");
 
         }
 			
@@ -279,10 +301,22 @@ namespace MMPuL
 		{
 			hideDebug = MMPuLConfig.GetBool("hideDebug", false);
 			alpha = MMPuLConfig.GetFloat("alpha", 0.5f);
+			menuRgb = MMPuLConfig.GetBool("menuRgb", false);
+			menuRemoveBox = MMPuLConfig.GetBool("menuRemoveBox", false);
 			ChanceofDeath = MMPuLConfig.GetInt("ChanceofDeath", 0);
+			mmpulverHue = (byte)MMPuLConfig.GetInt("mmpulverHue", 100); mmpulverHueLast = mmpulverHue;
 			disabledChatWinText = MMPuLConfig.GetBool("disabledChatWinText", false);
 			AllowColorCommand = MMPuLConfig.GetBool("AllowColorCommand", false);
 			AllowColorFortegreen = MMPuLConfig.GetBool("AllowColorFortegreen", false);
+			unlockmmpulverHue = MMPuLConfig.GetBool("unlockmmpulverHue", false); if (mmpulverHue % 10 != 0 && mmpulverHue != 255) unlockmmpulverHue = true;
+			if (Application.isMobilePlatform)
+			{
+				mobilebuttonHide = MMPuLConfig.GetBool("mobilebuttonHide", false);
+				mobilebuttonRGB = MMPuLConfig.GetBool("mobilebuttonRGB", false);
+				mobilebuttonSizeMulti = MMPuLConfig.GetFloat("mobilebuttonSizeMulti", 1f);
+				mobilebuttonOffset = MMPuLConfig.GetFloat("mobilebuttonOffset", 15f);
+				mobilebuttonHeight = MMPuLConfig.GetFloat("mobilebuttonHeight", 150f);
+			}
 			// Стандартный режим
 			MoreImpsMode = MMPuLConfig.GetBool("MoreImpsMode", false);
 			impcount = MMPuLConfig.GetInt("impcount", 3);
@@ -330,6 +364,10 @@ namespace MMPuL
 			TrafficRedDuration = MMPuLConfig.GetFloat("TrafficRedDuration", 10f);
 			TrafficMatchDuration = MMPuLConfig.GetFloat("TrafficMatchDuration", 120f);
 
+			// ffa
+			teamFFA = MMPuLConfig.GetBool("teamFFA", false);
+			selectedTeamsFFA = (byte)MMPuLConfig.GetInt("selectedTeamsFFA", 2);
+
 			// Копы и преступники
 			CopsCatchDistance = MMPuLConfig.GetFloat("CopsCatchDistance", 1f);
 			CopsCatchCooldownDuration = MMPuLConfig.GetFloat("CopsCatchCooldownDuration", 1f);
@@ -351,7 +389,7 @@ namespace MMPuL
 			RulesTextHotPotato = MMPuLConfig.GetString("RulesTextHotPotato", "Правила режима Горячая Картошка:\n\nЦель Мирных (Голубых) выжить последним. В начале игры случайному игроку выдаётся картошка (Оранжевый). Игроки могут передавать картошку пройдя рядом, за 3 секунды до взрыва картошка становится чёрной, когда игрок взрывается и отправляется в призраки случайному человеку выдаётся картошка до тех пор пока не останется один игрок.");
 			RulesTextFreezeTag = MMPuLConfig.GetString("RulesTextFreezeTag", "Правила режима Заморозки:\n\nЦель Мирных (Лаймовых/Голубых) выжить определенное количество секунд, цель Таггеров (Красных) заморозить всех Мирных. Мирные могут размараживать замороженных игроков, чтобы разморозить или заморозить игрока нужно просто пройти рядом с ним, замороженные игроки не могут двигаться а так же если быть замороженным слишком долго то вы умрёте.");
 			RulesTextTraffic = MMPuLConfig.GetString("RulesTextTraffic", "Правила режима Светофор:\n\nЦель выполнить/выполнить-первым все задания. Когда ваш цвет лаймовый или жёлтый вы можете двигаться. Когда ваш цвет красный вам запрещено двигаться иначе вы умрёте. После выполнения всех заданий вы станете голубым.");
-			RulesTextFFA = MMPuLConfig.GetString("RulesTextFFA", "Правила режима Все Против Всех:\n\nНикаких правил тупо мочим друг друга, все игроки являются предателями, последний выживший побеждает.");
+			RulesTextFFA = MMPuLConfig.GetString("RulesTextFFA", "Правила режима Все Против Всех:\n\nНикаких правил тупо мочим друг друга, все игроки являются предателями, последний(яя) выживший(ая) игрок/команда побеждает.");
 			RulesTextCNR = MMPuLConfig.GetString("RulesTextCNR", "Правила режима Копы И Преступники:\n\nЦель Мирных (Черных/Желтых) выжить определенное количество секунд, цель Копов (Синих) поймать всех преступников. Чтобы поймать/освободить преступника нужно просто пройти рядом. Когда вас поймают вы тпхнитесь на случайный люк, станете желтым и не сможете двигаться до тех пор пока вас не освободят.");
 			RulesTextRoomRush = MMPuLConfig.GetString("RulesTextRoomRush", "Правила режима Забег На Скорость:\n\nЦель добраться до нужной комнаты как можно быстрее, если вы прибежите последним или не успеете то вы умрёте. Чтобы понять где нужная комната просто посмотрите где находится ваше единственное задание.");
 			RulesTextHitman = MMPuLConfig.GetString("RulesTextHitman", "Правила режима Хитман:\n\nУ каждого игрока есть цель (на вашем экране она красная). Убейте свою цель, чтобы получить её цель. Если убьёте не того — вы умрёте. Побеждает последний выживший, а если время вышло — все выжившие.");
@@ -361,10 +399,22 @@ namespace MMPuL
 		{
 			MMPuLConfig.SetBool("hideDebug", hideDebug);
 			MMPuLConfig.SetFloat("alpha", alpha);
+			MMPuLConfig.SetBool("menuRgb", menuRgb);
+			MMPuLConfig.SetBool("menuRemoveBox", menuRemoveBox);
 			MMPuLConfig.SetInt("ChanceofDeath", ChanceofDeath);
+			MMPuLConfig.SetInt("mmpulverHue", mmpulverHue);
 			MMPuLConfig.SetBool("disabledChatWinText", disabledChatWinText);
 			MMPuLConfig.SetBool("AllowColorCommand", AllowColorCommand);
 			MMPuLConfig.SetBool("AllowColorFortegreen", AllowColorFortegreen);
+			MMPuLConfig.SetBool("unlockmmpulverHue", unlockmmpulverHue);
+			if (Application.isMobilePlatform)
+			{
+				MMPuLConfig.SetBool("mobilebuttonHide", mobilebuttonHide);
+				MMPuLConfig.SetBool("mobilebuttonRGB", mobilebuttonRGB);
+				MMPuLConfig.SetFloat("mobilebuttonSizeMulti", mobilebuttonSizeMulti);
+				MMPuLConfig.SetFloat("mobilebuttonOffset", mobilebuttonOffset);
+				MMPuLConfig.SetFloat("mobilebuttonHeight", mobilebuttonHeight);
+			}
 			// Стандартный режим
 			MMPuLConfig.SetBool("MoreImpsMode", MoreImpsMode);
 			MMPuLConfig.SetInt("impcount", impcount);
@@ -412,6 +462,10 @@ namespace MMPuL
 			MMPuLConfig.SetFloat("TrafficRedDuration", TrafficRedDuration);
 			MMPuLConfig.SetFloat("TrafficMatchDuration", TrafficMatchDuration);
 
+			//ffa
+			MMPuLConfig.SetBool("teamFFA", teamFFA);
+			MMPuLConfig.SetInt("selectedTeamsFFA", selectedTeamsFFA);
+
 			// Копы и преступники
 			MMPuLConfig.SetFloat("CopsCatchDistance", CopsCatchDistance);
 			MMPuLConfig.SetFloat("CopsCatchCooldownDuration", CopsCatchCooldownDuration);
@@ -452,31 +506,88 @@ namespace MMPuL
 			private Vector2 scrollPos2;
 			private bool InSettings = false;
 			private const float SendCooldown = 10f;
-			
-			GUIStyle windowStyle;
+			private byte menuHue = 0;
+			private bool moveMobileButton = false;
+			private bool isDraggingMobileButton = false;
+			private Vector2 mobileButtonDragOffset;
+			private Color color = new Color(1f, 1f, 1f);
 			
             private void OnGUI()
             {
+				menuHue++;
+				if (Application.isMobilePlatform && !mobilebuttonHide)
+				{
+					Rect buttonRect = new Rect(mobilebuttonOffset,mobilebuttonHeight,80 * mobilebuttonSizeMulti,30 * mobilebuttonSizeMulti);
+					Event e = Event.current;
+
+					if (moveMobileButton)
+					{
+						if (e.type == EventType.MouseDown && buttonRect.Contains(e.mousePosition))
+						{
+							isDraggingMobileButton = true;
+							mobileButtonDragOffset = e.mousePosition - new Vector2(buttonRect.x, buttonRect.y);
+							e.Use();
+						}
+						
+						if (isDraggingMobileButton && e.type == EventType.MouseDrag)
+						{
+							mobilebuttonOffset = e.mousePosition.x - mobileButtonDragOffset.x;
+							mobilebuttonHeight = e.mousePosition.y - mobileButtonDragOffset.y;
+							mobilebuttonOffset = Mathf.Clamp(mobilebuttonOffset, 0, Screen.width - 80);
+							mobilebuttonHeight = Mathf.Clamp(mobilebuttonHeight, 0, Screen.height - 30);
+							e.Use();
+						}
+						
+						if (e.type == EventType.MouseUp) isDraggingMobileButton = false; 
+					}
+
+					if (mobilebuttonRGB)
+					{
+						if (moveMobileButton) 
+								GUI.Button(buttonRect,
+								$"<size={(int)(9 * mobilebuttonSizeMulti)}px>" +
+								$"<color=#{HueToHex((byte)menuHue)}>П</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 5))}>Е</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 10))}>P</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 15))}>Е</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 20))}>М</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 25))}>Е</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 30))}>Щ</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 35))}>ЕН</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 40))}>ИЕ</color>" +
+								$"</size>"); 
+						else if (GUI.Button(buttonRect,
+								$"<size={(int)(10 * mobilebuttonSizeMulti)}px>" +
+								$"<color=#{HueToHex((byte)menuHue)}>M</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 5))}>M</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 10))}>P</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 15))}>u</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 20))}>L</color>" +
+								$" <color=#{HueToHex((byte)(menuHue + 25))}>м</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 30))}>е</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 35))}>н</color>" +
+								$"<color=#{HueToHex((byte)(menuHue + 40))}>ю</color>" +
+								$"</size>")) ShowMenu = !ShowMenu;
+					}
+					else
+					{
+						if (moveMobileButton) GUI.Button(buttonRect, $"<size={(int)(9 * mobilebuttonSizeMulti)}px>ПЕРЕМЕЩЕНИЕ</size>"); 
+						else if (GUI.Button(buttonRect, $"<size={(int)(10 * mobilebuttonSizeMulti)}px>MMPuL меню</size>")) ShowMenu = !ShowMenu;
+					}
+				}
                 if (!ShowMenu) return;
-				windowStyle = new GUIStyle(GUI.skin.window);
-
-				// берём стандартный фон и делаем из него полупрозрачный
-				Texture2D bg = MakeTex(1, 1, new Color(0.2f, 0.2f, 0.2f, alpha));
-
-				windowStyle.normal.background = bg;
-				windowStyle.focused.background = bg;
-				windowStyle.active.background = bg;
-
-				windowStyle.onNormal.background = bg;
-				windowStyle.onFocused.background = bg;
-				windowStyle.onActive.background = bg;
 				
-                _windowRect = GUI.Window(8001, _windowRect, (GUI.WindowFunction)DrawWindow, $"MMPuL {mmpulver} by @hostmods", windowStyle);
+				if (menuRgb) color = Color.HSVToRGB(menuHue / 255f, 1f, 1f);
+				else color = new Color(1f, 1f, 1f);
+				color.a = alpha;
+				GUI.backgroundColor = color;
+                _windowRect = GUI.Window(676767, _windowRect, (GUI.WindowFunction)DrawWindow, $"MMPuL {mmpulver} by @hostmods");
             }
 			
 			private void DrawWindow(int id)
 			{
-				GUILayout.BeginVertical(GUI.skin.box);
+				if (!menuRemoveBox) GUILayout.BeginVertical(GUI.skin.box);
+				else GUILayout.BeginVertical();
 				GUILayout.BeginHorizontal();
 				if (!InSettings)
 				{
@@ -488,31 +599,32 @@ namespace MMPuL
 				}
 				
 				GUILayout.FlexibleSpace();
-				if (GUILayout.Button("️☀", GUILayout.Width(25), GUILayout.Height(25))) {InSettings = !InSettings;}
-				if (GUILayout.Button("╳", GUILayout.Width(25), GUILayout.Height(25))) {ShowMenu = false;}
+				if (GUILayout.Button(InSettings ? "Режимы" : "Настройки", GUILayout.Width(75), GUILayout.Height(25))) {InSettings = !InSettings;}
+				if (GUILayout.Button("╳", GUILayout.Width(25), GUILayout.Height(25))) {ShowMenu = false; moveMobileButton = false;}
 				GUILayout.EndHorizontal();
 				GUILayout.Space(20);
 				GUILayout.EndVertical();
 				
 				GUILayout.BeginHorizontal();
-				GUILayout.BeginVertical(GUI.skin.box);
+				if (!menuRemoveBox) GUILayout.BeginVertical(GUI.skin.box);
+				else GUILayout.BeginVertical();
 				scrollPos = GUILayout.BeginScrollView(scrollPos, GUILayout.Width(120));
 				if (!InSettings)
 				{
-					InnerNetClient.GameStates a;
-					if (AmongUsClient.Instance != null) a = AmongUsClient.Instance.GameState;
-					else a = InnerNetClient.GameStates.Started;
-					var b = InnerNetClient.GameStates.Started;
-					if (GUILayout.Button("<size=10px>Стандартный</size>") && a != b) {GameModeTab = 1;}
-					if (GUILayout.Button("<size=10px>Мини-игры</size>") && a != b) {GameModeTab = 2;}
-					if (GUILayout.Button("<size=10px>Зомби</size>") && a != b) {GameModeTab = 3;}
-					if (GUILayout.Button("<size=10px>Картошка</size>") && a != b) {GameModeTab = 4;}
-					if (GUILayout.Button("<size=10px>Заморозки</size>") && a != b) {GameModeTab = 5;}
-					if (GUILayout.Button("<size=10px>Светофор</size>") && a != b) {GameModeTab = 6;}
-					if (GUILayout.Button("<size=10px>ФФА</size>") && a != b) {GameModeTab = 7;}
-					if (GUILayout.Button("<size=10px>Копы&Робберс</size>") && a != b) {GameModeTab = 8;}
-					if (GUILayout.Button("<size=10px>Забег</size>") && a != b) {GameModeTab = 9;}
-					if (GUILayout.Button("<size=10px>Хитман</size>") && a != b) {GameModeTab = 10;}
+					bool can = true;
+					try {
+						bool can0 = AmongUsClient.Instance.AmHost || !AmongUsClient.Instance.IsInGame;
+						can = !AmongUsClient.Instance.IsGameStarted && can0; } catch {}
+					if (GUILayout.Button("<size=10px>Стандартный</size>") && can) {GameModeTab = 1; Coroutines.Instance.RpcGM();}
+					if (GUILayout.Button("<size=10px>Мини-игры</size>") && can) {GameModeTab = 2; Coroutines.Instance.RpcGM();}
+					if (GUILayout.Button("<size=10px>Зомби</size>") && can) {GameModeTab = 3; Coroutines.Instance.RpcGM();}
+					if (GUILayout.Button("<size=10px>Картошка</size>") && can) {GameModeTab = 4; Coroutines.Instance.RpcGM();}
+					if (GUILayout.Button("<size=10px>Заморозки</size>") && can) {GameModeTab = 5; Coroutines.Instance.RpcGM();}
+					if (GUILayout.Button("<size=10px>Светофор</size>") && can) {GameModeTab = 6; Coroutines.Instance.RpcGM();}
+					if (GUILayout.Button("<size=10px>ФФА</size>") && can) {GameModeTab = 7; Coroutines.Instance.RpcGM();}
+					if (GUILayout.Button("<size=10px>Копы&Робберс</size>") && can) {GameModeTab = 8; Coroutines.Instance.RpcGM();}
+					if (GUILayout.Button("<size=10px>Забег</size>") && can) {GameModeTab = 9; Coroutines.Instance.RpcGM();}
+					if (GUILayout.Button("<size=10px>Хитман</size>") && can) {GameModeTab = 10; Coroutines.Instance.RpcGM();}
 				}
 				else
 				{
@@ -525,7 +637,8 @@ namespace MMPuL
 				
 				GUILayout.FlexibleSpace();
 				
-				GUILayout.BeginVertical(GUI.skin.box);
+				if (!menuRemoveBox) GUILayout.BeginVertical(GUI.skin.box);
+				else GUILayout.BeginVertical();
 				scrollPos2 = GUILayout.BeginScrollView(scrollPos2, GUILayout.Width(340)); 
 				if (!InSettings)
 				{
@@ -537,18 +650,23 @@ namespace MMPuL
 							MoreImpsMode = GUILayout.Toggle(MoreImpsMode, "Кастомное количество предателей");
 							if (MoreImpsMode)
 							{
+								GUILayout.BeginHorizontal(); GUILayout.Space(20); GUILayout.BeginVertical();
 								GUILayout.Label($"Количество предателей: {impcount:F0}");
 								impcount = Mathf.RoundToInt(GUILayout.HorizontalSlider(impcount, 1f, 15f));
+								GUILayout.EndVertical(); GUILayout.EndHorizontal();
 							}
 							ChaosMode = GUILayout.Toggle(ChaosMode, "Хаос режим");
 							if (ChaosMode)
 							{
+								GUILayout.BeginHorizontal(); GUILayout.Space(20); GUILayout.BeginVertical();
 								GUILayout.Label($"Между случайными событиями: {ChaosInterval:F1}s");
 								ChaosInterval = Mathf.Round(GUILayout.HorizontalSlider(ChaosInterval, 0.5f, 15f) / 0.5f) * 0.5f;
+								GUILayout.EndVertical(); GUILayout.EndHorizontal();
 							}
 							SSPartyMode = GUILayout.Toggle(SSPartyMode, "Морф Вечеринка");
 							if (SSPartyMode)
 							{
+								GUILayout.BeginHorizontal(); GUILayout.Space(20); GUILayout.BeginVertical();
 								SSPartyEveryMode = GUILayout.Toggle(SSPartyEveryMode, "Менять каждый раунд");
 								SSPartySwapMode = GUILayout.Toggle(SSPartySwapMode, "Свап режим (Все меняются обликом)");
 								if (!SSPartySwapMode)
@@ -569,8 +687,8 @@ namespace MMPuL
 									}
 									catch {selectedPlayer = 0;}
 								}
+								GUILayout.EndVertical(); GUILayout.EndHorizontal();
 							}
-					
 							break;
 
 						case 2:
@@ -580,16 +698,20 @@ namespace MMPuL
 							MiniGameClone = GUILayout.Toggle(MiniGameClone, "Мини-игра \"Клон\"");
 							if (MiniGameClone)
 							{
+								GUILayout.BeginHorizontal(); GUILayout.Space(20); GUILayout.BeginVertical();
 								MiniGameSchool = false;
 								GUILayout.Label($"Максимальное кол-во ошибок: {MiniGameCloneMaxFails:F0}");
 								MiniGameCloneMaxFails = Mathf.RoundToInt(GUILayout.HorizontalSlider(MiniGameCloneMaxFails, 0f, 5f));
+								GUILayout.EndVertical(); GUILayout.EndHorizontal();
 							}
 							MiniGameSchool = GUILayout.Toggle(MiniGameSchool, "Мини-игра \"Школа\"");
 							if (MiniGameSchool)
 							{
+								GUILayout.BeginHorizontal(); GUILayout.Space(20); GUILayout.BeginVertical();
 								MiniGameClone = false;
 								GUILayout.Label($"Максимальное кол-во ошибок: {MiniGameSchoolMaxFails:F0}");
 								MiniGameSchoolMaxFails = Mathf.RoundToInt(GUILayout.HorizontalSlider(MiniGameSchoolMaxFails, 0f, 5f));
+								GUILayout.EndVertical(); GUILayout.EndHorizontal();
 							}
 							break;
 
@@ -698,7 +820,18 @@ namespace MMPuL
 						case 7:
 							GUILayout.Label("<b>Все Против Всех</b>");
 							GUILayout.Space(10);
-							GUILayout.Label("В данном режиме настройки не прилагаются.");
+							teamFFA = GUILayout.Toggle(teamFFA, "Командный ФФА");
+							if (teamFFA)
+							{
+								GUILayout.BeginHorizontal(); GUILayout.Space(20); GUILayout.BeginVertical();
+								int plrs = 15;
+								try {plrs = PlayerControl.AllPlayerControls.Count;} catch {}
+								var (minTeams, maxTeams, strTeams, _) = GetTeamDistribution(selectedTeamsFFA, plrs);
+								GUILayout.Label($"{selectedTeamsFFA} Командs: {strTeams}");
+								selectedTeamsFFA = Math.Min(selectedTeamsFFA, maxTeams);
+								selectedTeamsFFA = (byte)GUILayout.HorizontalSlider(selectedTeamsFFA, minTeams, maxTeams);
+								GUILayout.EndVertical(); GUILayout.EndHorizontal();
+							}
 							break;
 							
 						case 8:
@@ -756,6 +889,29 @@ namespace MMPuL
 							GUILayout.Space(10);
 							GUILayout.Label("Прозрачность окна: " + alpha);
 							alpha = GUILayout.HorizontalSlider(alpha, 0f, 1f);
+							menuRgb = GUILayout.Toggle(menuRgb, "RGB Подсветка (+67 фпс)");
+							menuRemoveBox = GUILayout.Toggle(menuRemoveBox, "Убрать квадартки вот эти зади");
+							GUILayout.Space(10);
+							if (Application.isMobilePlatform)
+							{
+								GUILayout.Label("Настройка кнопки для открытися меню");
+								mobilebuttonHide = GUILayout.Toggle(mobilebuttonHide, mobilebuttonHide ? "Показать кнопку\r\n(открыть меню можно тремя пальцами)" : "Спрятать кнопку");
+								if (!mobilebuttonHide)
+								{
+									GUILayout.BeginHorizontal(); GUILayout.Space(20); GUILayout.BeginVertical();
+									mobilebuttonRGB = GUILayout.Toggle(mobilebuttonRGB, "RGB подсветка кнопки");
+									moveMobileButton = GUILayout.Toggle(moveMobileButton, "Перемещать кнопку пальцем");
+									GUILayout.Label($"Размер кнопки: {mobilebuttonSizeMulti:F2}x");
+									mobilebuttonSizeMulti = GUILayout.HorizontalSlider(mobilebuttonSizeMulti, 0.8f, 3f);
+									GUILayout.Label($"Отступ от края: {mobilebuttonOffset:F1}px");
+									mobilebuttonOffset = Math.Min(mobilebuttonOffset, Screen.width - 80 * mobilebuttonSizeMulti);
+									mobilebuttonOffset = GUILayout.HorizontalSlider(mobilebuttonOffset, 0f, Screen.width - 80 * mobilebuttonSizeMulti);
+									GUILayout.Label($"Высота позиции: {mobilebuttonHeight:F1}px");
+									mobilebuttonHeight = Math.Min(mobilebuttonHeight, Screen.height - 30 * mobilebuttonSizeMulti);
+									mobilebuttonHeight = GUILayout.HorizontalSlider(mobilebuttonHeight, 0f, Screen.height - 30 * mobilebuttonSizeMulti);
+									GUILayout.EndVertical(); GUILayout.EndHorizontal();
+								}
+							}
 							break;
 
 						case 2:
@@ -809,14 +965,19 @@ namespace MMPuL
 								try {
 								if (PlayerControl.LocalPlayer != null) 
 								{
+									GUILayout.BeginHorizontal(); GUILayout.Space(20); GUILayout.BeginVertical();
 									GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {IsPlayerInRoom(PlayerControl.LocalPlayer)}");
 									GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {HostRoom1SAgo()}");
 									GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {PlayerControl.LocalPlayer.GetTruePosition()}");
 									GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {HostPos1SAgo()}");
 									GUILayout.Label($"{PlayerControl.LocalPlayer.Data.PlayerName}: {string.Join(", ", PlayerRooms(PlayerControl.LocalPlayer).Select(room => room.RoomId))}");
+									GUILayout.EndVertical(); GUILayout.EndHorizontal();
 								}
 								}
 								catch {}
+								GUILayout.BeginHorizontal(); GUILayout.Space(20); GUILayout.BeginVertical();
+								GUILayout.Label($"hue:{mmpulverHue} hueLast:{mmpulverHueLast}");
+								GUILayout.EndVertical(); GUILayout.EndHorizontal();
 							}
 							GUILayout.Space(10);
 							GUILayout.Label("Сохранение настроек режимов и прочее");
@@ -824,159 +985,33 @@ namespace MMPuL
 							{
 								SaveGameSettings();
 							}
-							if (GUILayout.Button("<b>Отправить в чат правила выбранного режима</b>") && Time.time >= nextSendTime)
+							var host = AmongUsClient.Instance.GetHost();
+							if (GUILayout.Button(nextSendTime < Time.time ? "<b>Отправить в чат правила выбранного режима</b>" : $"<b>{nextSendTime - Time.time:F1}</b>") && Time.time >= nextSendTime && host != null && playerVersions.ContainsKey(host.Character?.PlayerId ?? byte.MaxValue))
 							{
 								nextSendTime = Time.time + SendCooldown;
-								switch (GameModeTab)
-								{
-									case 1:
-										if (!ChaosMode && !SSPartyMode) {
-											if (GameManager.Instance.LogicOptions.currentGameOptions.GameMode == GameModes.HideNSeek || GameManager.Instance.LogicOptions.currentGameOptions.GameMode == GameModes.SeekFools) SendChatText(RulesTextClassicHnS, true);
-											else SendChatText(RulesTextClassic, true);
-										}
-										if (ChaosMode) SendChatText(RulesTextClassicChaos, true);
-										if (SSPartyMode) SendChatText(RulesTextClassicSSParty, true);
-										break;
-									
-									case 2:
-										if (MiniGameClone) SendChatText(RulesTextMiniGameClone, true);
-										if (MiniGameSchool) SendChatText(RulesTextMiniGameSchool, true);
-										break;
-									
-									case 3:
-										SendChatText(RulesTextZombie, true);
-										break;
-									
-									case 4:
-										SendChatText(RulesTextHotPotato, true);
-										break;
-									
-									case 5:
-										SendChatText(RulesTextFreezeTag, true);
-										break;
-									
-									case 6:
-										SendChatText(RulesTextTraffic, true);
-										break;
-									
-									case 7:
-										SendChatText(RulesTextFFA, true);
-										break;
-									
-									case 8:
-										SendChatText(RulesTextCNR, true);
-										break;
-									
-									case 9:
-										SendChatText(RulesTextRoomRush, true);
-										break;
-									
-									case 10:
-										SendChatText(RulesTextHitman, true);
-										break;
-								}
+								SendGMRules();
 							}
-							if (GUILayout.Button("<b>Отправить в чат настройки выбранного режима</b>") && Time.time >= nextSendTime)
+							if (GUILayout.Button(nextSendTime < Time.time ? "<b>Отправить в чат настры выбранного режима</b>" : $"<b>{nextSendTime - Time.time:F1}</b>") && Time.time >= nextSendTime && AmongUsClient.Instance.AmHost)
 							{
 								nextSendTime = Time.time + SendCooldown;
-								string modeSettings;
-								switch (GameModeTab)
-								{
-									case 1:
-										modeSettings = "Настройки режима Классический:\n\n";
-										if (MoreImpsMode) modeSettings += $"Кастом кол-во предов: {impcount:F0}\n\n";
-										if (ChaosMode) modeSettings += $"Интервал случайных событий: {ChaosInterval:F1}s\n\n";
-										if (SSPartyMode) modeSettings += $"Морф Вечеринка: {SSPartyMode}\nМенять облик каждый раунд: {SSPartyEveryMode}\nСвап: {SSPartySwapMode}";
-										SendChatText(modeSettings, false);
-										break;
-
-									case 2:
-										modeSettings = "Настройки режима Мини-игры:\n\n";
-										if (MiniGameClone) modeSettings += $"Клон: макс кол-во ошибок преда: {MiniGameCloneMaxFails:F0}";
-										if (MiniGameSchool) modeSettings += $"Школа: макс кол-во ошибок преда: {MiniGameSchoolMaxFails:F0}";
-										modeSettings += $"\n\nОдинаковые задания у всех: {SameTasks}";
-										SendChatText(modeSettings, false);
-										break;
-
-									case 3:
-										modeSettings = "Настройки режима Зомби:\n\n";
-										modeSettings += $"Зомби спавнится сразу: {ZombieSpawnImmediately}\n";
-										modeSettings += $"Дистанция заражения: {InfectionDistance:F1}m\n";
-										modeSettings += $"Авто-победа мирных: {ZombieMatchDuration:F0}s\n";
-										modeSettings += $"Скорость для Зомби: {ZombieSpeedSetting:F2}x\n";
-										modeSettings += $"Зрение для Зомби: {ZombieVisionSetting:F2}x";
-										SendChatText(modeSettings, false);
-										break;
-										
-									case 4:
-										modeSettings = "Настройки режима Картошка:\n\n";
-										modeSettings += $"Дистанция передачи: {PotatoTransferDistance:F1}m\n";
-										modeSettings += $"Время взрыва картошки: {PotatoDetonationTime:F0}s\n";
-										modeSettings += $"Задержка передачи: {PotatoTransferCooldown:F2}s\n";
-										modeSettings += $"Длительность матча: {PotatoMatchDuration:F0}s";
-										SendChatText(modeSettings, false);
-										break;
-										
-									case 5:
-										modeSettings = "Настройки режима Заморозки:\n\n";
-										modeSettings += $"Дистанция контакта: {FreezeDistance:F1}m\n";
-										modeSettings += $"Время до смерти во льду: {FreezeDeathTime:F0}s\n";
-										modeSettings += $"Кд заморозки (Таггер): {TaggerFreezeCooldown:F2}s\n";
-										modeSettings += $"Кд разморозки (Мирн): {CrewUnfreezeCooldown:F2}s\n";
-										modeSettings += $"Длительность матча: {FreezeMatchDuration:F0}s\n";
-										modeSettings += $"Количество Таггеров: {TaggerCount}\n";
-										modeSettings += $"Скорость Таггеров (множитель): {TaggerSpeedMod:F2}x";
-										SendChatText(modeSettings, false);
-										break;
-										
-									case 6:
-										modeSettings = "Настройки режима Светофор:\n\n";
-										modeSettings += $"Время зеленого света: {TrafficGreenDuration:F0}s\n";
-										modeSettings += $"Время желтого света: {TrafficYellowDuration:F2}s\n";
-										modeSettings += $"Время красного света: {TrafficRedDuration:F0}s\n";
-										modeSettings += $"Длительность матча: {TrafficMatchDuration:F0}s\n";
-										modeSettings += $"Побеждает первый выполнивший задания: {_trafficOnlyOne}\n\n";
-										modeSettings += $"Одинаковые задания у всех: {SameTasks}";
-										SendChatText(modeSettings, false);
-										break;
-										
-									case 7:
-										modeSettings = "Настройки режима FFA:\n\n";
-										modeSettings += $"В данном режиме настройки не прилагаются";
-										SendChatText(modeSettings, false);
-										break;
-										
-									case 8:
-										modeSettings = "Настройки режима Копы и Преступники:\n\n";
-										modeSettings += $"Дистанция поимки: {CopsCatchDistance:F1}m\n";
-										modeSettings += $"Перезарядка поимки: {CopsCatchCooldownDuration:F1}s\n";
-										modeSettings += $"Количество копов: {CopsCount}\n";
-										modeSettings += $"Длительность матча: {CopsMatchDuration:F0}s\n\n";
-										modeSettings += $"Одинаковые задания у всех: {SameTasks}";
-										SendChatText(modeSettings, false);
-										break;
-									
-									case 9:
-										modeSettings = "Настройки режима Забег На Скорость:\n\n";
-										modeSettings += $"Время на то чтобы добежать до комнаты: {RoomRushTimer}s";
-										SendChatText(modeSettings, false);
-										break;
-									
-									case 10:
-										modeSettings = "Настройки режима Хитман:\n\n";
-										modeSettings += $"Длительность матча: {hitmanMatchDuration:F0}s";
-										SendChatText(modeSettings, false);
-										break;
-
-									default:
-										break;
-								}
+								SendGMSettings();
 							}
 							disabledChatWinText = GUILayout.Toggle(disabledChatWinText, "Отключить отправку победителей в чат");
+							GUILayout.Space(10);
+							GUILayout.Label("Отображение вашей версии мода для других");
+							GUILayout.Space(5);
+							if (mmpulverHue == mmpulverHueLast) GUILayout.Label($"Выбранный цвет: <color=#{HueToHex(mmpulverHue)}>MMPuL {mmpulver}</color>");
+							else GUILayout.Label($"Выбранный цвет: <color=#{HueToHex(mmpulverHue)}>MMPuL {mmpulver}</color>*");
+							if (unlockmmpulverHue) mmpulverHue = (byte)Mathf.Round(GUILayout.HorizontalSlider(mmpulverHue, 0f, 255f));
+							else mmpulverHue = (byte)Math.Min(Mathf.Round(GUILayout.HorizontalSlider(mmpulverHue, 0f, 255f) / 10f) * 10f, 255f);
+							if (!AmongUsClient.Instance.IsInGame) mmpulverHueLast = mmpulverHue;
+							unlockmmpulverHue = GUILayout.Toggle(unlockmmpulverHue, "Тонкая настройка цвета");
 							break;
 
 						default:
-							
+							GUILayout.Label("<b>Неизвестный режим</b>");
+							GUILayout.Space(10);
+							GUILayout.Label($"ID режима: {GameModeTab}");
 							break;
 					}
 				}
@@ -1091,7 +1126,180 @@ namespace MMPuL
 		public static Vector2 HostPos1SAgo() {return Coroutines.Instance.GetPosition05SecondsAgo(PlayerControl.LocalPlayer);}
 		public static bool HostRoom1SAgo() {return Coroutines.Instance.WasPlayerInRoom05SecondsAgo(PlayerControl.LocalPlayer);}
 		
-		
+		public static (byte minTeams, byte maxTeams, string strTeams, byte[] teamDistribution) GetTeamDistribution(int selectedTeams, int playerCount)
+		{
+			// Ограничения
+			playerCount = Mathf.Clamp(playerCount, 0, 15);
+
+			byte minTeams = 2;
+			byte maxTeams = (byte)Mathf.Clamp(playerCount, 2, 8);
+
+			// Ограничиваем выбранное количество команд
+			int teams = Mathf.Clamp(selectedTeams, minTeams, maxTeams);
+
+			// Количество игроков в каждой команде
+			byte[] distribution = new byte[teams];
+
+			int basePlayers = playerCount / teams;
+			int remainder = playerCount % teams;
+
+			for (int i = 0; i < teams; i++)
+			{
+				distribution[i] = (byte)(basePlayers + (i < remainder ? 1 : 0));
+			}
+
+			// Строка для интерфейса
+			string strTeams = string.Join("<size=10px>vs</size>", distribution);
+
+			return (minTeams, maxTeams, strTeams, distribution);
+		}
+		public static void SendGMSettings()
+		{
+			string modeSettings;
+			switch (GameModeTab)
+			{
+				case 1:
+					modeSettings = "Настройки режима Классический:\n\n";
+					if (MoreImpsMode) modeSettings += $"Кастом кол-во предов: {impcount:F0}\n\n";
+					if (ChaosMode) modeSettings += $"Интервал случайных событий: {ChaosInterval:F1}s\n\n";
+					if (SSPartyMode) modeSettings += $"Морф Вечеринка: {SSPartyMode}\nМенять облик каждый раунд: {SSPartyEveryMode}\nСвап: {SSPartySwapMode}";
+					SendChatText(modeSettings, false);
+					break;
+
+				case 2:
+					modeSettings = "Настройки режима Мини-игры:\n\n";
+					if (MiniGameClone) modeSettings += $"Клон: макс кол-во ошибок преда: {MiniGameCloneMaxFails:F0}";
+					if (MiniGameSchool) modeSettings += $"Школа: макс кол-во ошибок преда: {MiniGameSchoolMaxFails:F0}";
+					modeSettings += $"\n\nОдинаковые задания у всех: {SameTasks}";
+					SendChatText(modeSettings, false);
+					break;
+
+				case 3:
+					modeSettings = "Настройки режима Зомби:\n\n";
+					modeSettings += $"Зомби спавнится сразу: {ZombieSpawnImmediately}\n";
+					modeSettings += $"Дистанция заражения: {InfectionDistance:F1}m\n";
+					modeSettings += $"Авто-победа мирных: {ZombieMatchDuration:F0}s\n";
+					modeSettings += $"Скорость для Зомби: {ZombieSpeedSetting:F2}x\n";
+					modeSettings += $"Зрение для Зомби: {ZombieVisionSetting:F2}x";
+					SendChatText(modeSettings, false);
+					break;
+					
+				case 4:
+					modeSettings = "Настройки режима Картошка:\n\n";
+					modeSettings += $"Дистанция передачи: {PotatoTransferDistance:F1}m\n";
+					modeSettings += $"Время взрыва картошки: {PotatoDetonationTime:F0}s\n";
+					modeSettings += $"Задержка передачи: {PotatoTransferCooldown:F2}s\n";
+					modeSettings += $"Длительность матча: {PotatoMatchDuration:F0}s";
+					SendChatText(modeSettings, false);
+					break;
+					
+				case 5:
+					modeSettings = "Настройки режима Заморозки:\n\n";
+					modeSettings += $"Дистанция контакта: {FreezeDistance:F1}m\n";
+					modeSettings += $"Время до смерти во льду: {FreezeDeathTime:F0}s\n";
+					modeSettings += $"Кд заморозки (Таггер): {TaggerFreezeCooldown:F2}s\n";
+					modeSettings += $"Кд разморозки (Мирн): {CrewUnfreezeCooldown:F2}s\n";
+					modeSettings += $"Длительность матча: {FreezeMatchDuration:F0}s\n";
+					modeSettings += $"Количество Таггеров: {TaggerCount}\n";
+					modeSettings += $"Скорость Таггеров (множитель): {TaggerSpeedMod:F2}x";
+					SendChatText(modeSettings, false);
+					break;
+					
+				case 6:
+					modeSettings = "Настройки режима Светофор:\n\n";
+					modeSettings += $"Время зеленого света: {TrafficGreenDuration:F0}s\n";
+					modeSettings += $"Время желтого света: {TrafficYellowDuration:F2}s\n";
+					modeSettings += $"Время красного света: {TrafficRedDuration:F0}s\n";
+					modeSettings += $"Длительность матча: {TrafficMatchDuration:F0}s\n";
+					modeSettings += $"Побеждает первый выполнивший задания: {_trafficOnlyOne}\n\n";
+					modeSettings += $"Одинаковые задания у всех: {SameTasks}";
+					SendChatText(modeSettings, false);
+					break;
+					
+				case 7:
+					modeSettings = "Настройки режима FFA:\n\n";
+					modeSettings += $"Командный ФФА: {teamFFA}\n";
+					if (teamFFA) modeSettings += $"Команд: {selectedTeamsFFA}";
+					SendChatText(modeSettings, false);
+					break;
+					
+				case 8:
+					modeSettings = "Настройки режима Копы и Преступники:\n\n";
+					modeSettings += $"Дистанция поимки: {CopsCatchDistance:F1}m\n";
+					modeSettings += $"Перезарядка поимки: {CopsCatchCooldownDuration:F1}s\n";
+					modeSettings += $"Количество копов: {CopsCount}\n";
+					modeSettings += $"Длительность матча: {CopsMatchDuration:F0}s\n\n";
+					modeSettings += $"Одинаковые задания у всех: {SameTasks}";
+					SendChatText(modeSettings, false);
+					break;
+				
+				case 9:
+					modeSettings = "Настройки режима Забег На Скорость:\n\n";
+					modeSettings += $"Время на то чтобы добежать до комнаты: {RoomRushTimer}s";
+					SendChatText(modeSettings, false);
+					break;
+				
+				case 10:
+					modeSettings = "Настройки режима Хитман:\n\n";
+					modeSettings += $"Длительность матча: {hitmanMatchDuration:F0}s";
+					SendChatText(modeSettings, false);
+					break;
+
+				default:
+					break;
+			}
+		}
+		public static void SendGMRules()
+		{
+			switch (GameModeTab)
+			{
+				case 1:
+					if (!ChaosMode && !SSPartyMode) {
+						if (GameManager.Instance.LogicOptions.currentGameOptions.GameMode == GameModes.HideNSeek || GameManager.Instance.LogicOptions.currentGameOptions.GameMode == GameModes.SeekFools) SendChatText(RulesTextClassicHnS, true);
+						else SendChatText(RulesTextClassic, true);
+					}
+					if (ChaosMode) SendChatText(RulesTextClassicChaos, true);
+					if (SSPartyMode) SendChatText(RulesTextClassicSSParty, true);
+					break;
+				
+				case 2:
+					if (MiniGameClone) SendChatText(RulesTextMiniGameClone, true);
+					if (MiniGameSchool) SendChatText(RulesTextMiniGameSchool, true);
+					break;
+				
+				case 3:
+					SendChatText(RulesTextZombie, true);
+					break;
+				
+				case 4:
+					SendChatText(RulesTextHotPotato, true);
+					break;
+				
+				case 5:
+					SendChatText(RulesTextFreezeTag, true);
+					break;
+				
+				case 6:
+					SendChatText(RulesTextTraffic, true);
+					break;
+				
+				case 7:
+					SendChatText(RulesTextFFA, true);
+					break;
+				
+				case 8:
+					SendChatText(RulesTextCNR, true);
+					break;
+				
+				case 9:
+					SendChatText(RulesTextRoomRush, true);
+					break;
+				
+				case 10:
+					SendChatText(RulesTextHitman, true);
+					break;
+			}
+		}
 		private static void SendChatText(string text, bool splitBySpaces)
 		{
 			if (string.IsNullOrEmpty(text))
@@ -1226,6 +1434,7 @@ namespace MMPuL
 					if (teamwin) ChatWinText += $"Итоги Светофора:\n\nПобедители:\n{impP}\nПроигравшие:\n{crwP}";
 					break;
 				case GM.FFA:
+					if (IsTeamFFAActive) {ChatWinText += $"Итоги командного ФФА:\n\nПобедители:\n{impP}\nПроигравшие:\n{crwP}"; break;}
 					if (teamwin) ChatWinText += $"Итоги ФФА:\n\nПобедитель:\n{impP}\nПроигравшие:\n{crwP}";
 					break;
 				case GM.CNR:
@@ -1248,15 +1457,75 @@ namespace MMPuL
 			}
 		}
 		
+		public static string HueToHex(byte hue)
+		{
+			double h = hue / 255.0 * 360.0;
+
+			double s = 1.0;
+			double v = 1.0;
+
+			double c = v * s;
+			double x = c * (1 - Math.Abs((h / 60.0) % 2 - 1));
+			double m = v - c;
+
+			double r = 0, g = 0, b = 0;
+
+			if (h < 60)       { r = c; g = x; }
+			else if (h < 120) { r = x; g = c; }
+			else if (h < 180) { g = c; b = x; }
+			else if (h < 240) { g = x; b = c; }
+			else if (h < 300) { r = x; b = c; }
+			else              { r = c; b = x; }
+
+			byte R = (byte)((r + m) * 255);
+			byte G = (byte)((g + m) * 255);
+			byte B = (byte)((b + m) * 255);
+
+			return $"{R:X2}{G:X2}{B:X2}";
+		}
+		
+		[HarmonyPatch(typeof(EjectMainMenu), nameof(EjectMainMenu.EjectCrewmate))]
+		public static class EjectMainMenuEjectCrewmatePatch
+		{
+			public static bool Prefix(EjectMainMenu __instance)
+			{
+				for (int i = 0; i < 50; i++)
+				{
+					PlayerParticle playerParticle = __instance.pool.Get<PlayerParticle>();
+					PlayerMaterial.SetColors(UnityEngine.Random.Range(0, 17), playerParticle.myRend);
+					__instance.PlacePlayer(playerParticle, false);
+				}
+				return false;
+			}
+		}
+		
         [HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.Update))]
         public static class UpdatePatch
         {
+			private static bool touchTriggered = false;
             public static void Postfix()
             {
 				if (!Enum.TryParse(knopkaDlyaOtkritiyaMenuMMPuL.Value, true, out KeyCode keyCode)) keyCode = KeyCode.F3;
-
+				if (!Enum.TryParse(knopkaDlyaOtpravkiPravil.Value, true, out KeyCode keyCode1)) keyCode1 = KeyCode.F1;
+				if (!Enum.TryParse(knopkaDlyaOtpravkiNastroek.Value, true, out KeyCode keyCode2)) keyCode2 = KeyCode.F2;
 				if (Input.GetKeyDown(keyCode)) ShowMenu = !ShowMenu;
-
+				var host = AmongUsClient.Instance.GetHost();
+				if (Input.GetKeyDown(keyCode1) && Time.time >= nextSendTime && host != null && playerVersions.ContainsKey(host.Character?.PlayerId ?? byte.MaxValue))
+				{
+					nextSendTime = Time.time + 10f;
+					SendGMRules();
+				}
+				if (Input.GetKeyDown(keyCode2) && Time.time >= nextSendTime && AmongUsClient.Instance.AmHost)
+				{
+					nextSendTime = Time.time + 10f;
+					SendGMSettings();
+				}
+				
+				if (Input.touchCount == 3 && !touchTriggered) {
+					ShowMenu = !ShowMenu;
+					touchTriggered = true; }
+				if (Input.touchCount < 3) touchTriggered = false; 
+				
 				if (MultiModePlugin.NeedToSnapHost)
 				{
 					// Накапливаем время между кадрами
@@ -1393,6 +1662,25 @@ namespace MMPuL
 				}
             }
         }
+		
+		[HarmonyPatch(typeof(PlayerPhysics), nameof(PlayerPhysics.LateUpdate))]
+		public static class LateUpdatePatch
+		{
+			public static void Postfix(PlayerPhysics __instance)
+			{
+				if (!AmongUsClient.Instance.IsGameStarted)
+				{
+					if (playerVersions.TryGetValue(__instance.myPlayer.PlayerId, out uint v))
+					{
+						var (hue, major, minor, patch) = UnpackVersion(v);
+						if (major == mmpulverX && minor == mmpulverY && patch == mmpulverZ) __instance.myPlayer.cosmetics.SetName($"<size=70%><color=#{HueToHex(hue)}>MMPuL {major}.{minor}.{patch}</color></size>\n{__instance.myPlayer.Data.PlayerName}");
+						else __instance.myPlayer.cosmetics.SetName($"<size=70%>*<color=#{HueToHex(hue)}>MMPuL {major}.{minor}.{patch}</color></size>\n{__instance.myPlayer.Data.PlayerName}");
+						__instance.myPlayer.cosmetics.nameText.transform.localPosition = new Vector3(0f, 0.093f, 0f);
+					}
+				}
+			}
+		}
+		
 		[HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnGameEnd))]
 		public static class OnGameEndPatch
 		{
@@ -1428,14 +1716,26 @@ namespace MMPuL
 				endfromgame = false;
 			}
 		}
-		[HarmonyPatch(typeof(GameData), nameof(GameData.HandleDisconnect), new Type[] { typeof(PlayerControl), typeof(DisconnectReasons) })]
-		public static class GameDataHandleDisconnectPatch
+		[HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnGameJoined))]
+		public static class OnGameJoinedPatch
 		{
-			public static void Prefix(PlayerControl player)
+			public static void Postfix(AmongUsClient __instance)
 			{
-				if (GameModeTab == 10 && hitmanGameActive && player != null && AmongUsClient.Instance.AmHost)
+				playerVersions.Clear();
+				
+				Coroutines.Instance.RpcVersion();
+			}
+		}
+		[HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnPlayerLeft))]
+		public static class OnPlayerLeftPatch
+		{
+			public static void Postfix(AmongUsClient __instance, [HarmonyArgument(0)] ClientData data, [HarmonyArgument(1)] DisconnectReasons reason)
+			{
+				playerVersions.Remove(data?.Character?.PlayerId ?? byte.MaxValue);
+				
+				if (GameModeTab == 10 && hitmanGameActive && data.Character != null && AmongUsClient.Instance.AmHost)
 				{
-					HitmanRemovePlayer(player.PlayerId);
+					HitmanRemovePlayer(data.Character.PlayerId);
 				}
 			}
 		}
@@ -1589,6 +1889,7 @@ namespace MMPuL
 				if (GameModeTab == 7)
 				{
 					IsFFAActive = true;
+					IsTeamFFAActive = teamFFA;
 					Coroutines.Instance.CoFFAModeStart();
 					return false;
 				}
@@ -1609,6 +1910,7 @@ namespace MMPuL
 				{
 					hitmanTargets.Clear();
 					hitmanGameActive = true;
+					IsTeamFFAActive = false;
 					Coroutines.Instance.CoFFAModeStart();
 					BatchedMessage batch = new BatchedMessage();
 					foreach (PlayerControl p in PlayerControl.AllPlayerControls)
@@ -1835,6 +2137,29 @@ namespace MMPuL
 					privateOptions.SetBool(BoolOptionNames.ImpostorsCanSeeProtect, true);
 					if (privateOptions.GetFloat(FloatOptionNames.KillCooldown) <= 6.5f) privateOptions.SetFloat(FloatOptionNames.KillCooldown, 6.5f);
 					MultiModePlugin.CustomNetworkHelper.SendPrivateOptions(privateOptions, PlayerControl.LocalPlayer.OwnerId); */
+				}
+			}
+		}
+
+		[HarmonyPatch(typeof(PlayerControl), nameof(PlayerControl.HandleRpc))]
+		public static class PlayerControlHandleRpcPatch
+		{
+			public static void Postfix(PlayerControl __instance, [HarmonyArgument(0)] byte callId, [HarmonyArgument(1)] MessageReader reader)
+			{
+				switch (callId)
+				{
+					case 111:
+						uint version = reader.ReadUInt32();
+						if (playerVersions.TryAdd(__instance.PlayerId, version))
+						{
+							Coroutines.Instance.RpcVersion();
+							if (AmongUsClient.Instance.AmHost) Coroutines.Instance.RpcGM();
+						}
+						break;
+					case 112:
+						byte gm = reader.ReadByte();
+						if (__instance.Data.ClientId == AmongUsClient.Instance.HostId) GameModeTab = gm;
+						break;
 				}
 			}
 		}
@@ -2892,6 +3217,7 @@ namespace MMPuL
                 UnityEngine.Debug.Log("[MMPuL] SCS Error: " + e.Message);
             }
         }
+		
 		// Патч 1: Запрещаем игре автоматически завершаться по ванильным правилам (например, когда предателей нет)
 		[HarmonyPatch(typeof(LogicGameFlowNormal), nameof(LogicGameFlowNormal.CheckEndCriteria))]
 		public static class EndCriteriaPatch
@@ -2904,7 +3230,68 @@ namespace MMPuL
 				{
 					return false;     // Пропускаем оригинальный метод
 				}
-				if (GameModeTab == 7 || GameModeTab == 10)
+				if (GameModeTab == 7)
+				{
+					if (IsTeamFFAActive)
+					{
+						HashSet<int> aliveTeams = new HashSet<int>();
+
+						foreach (PlayerControl player in PlayerControl.AllPlayerControls)
+						{
+							if (player == null || player.Data == null || player.Data.Disconnected || player.Data.IsDead)
+								continue;
+
+							if (playerTeams.TryGetValue(player.PlayerId, out int teamId))
+							{
+								aliveTeams.Add(teamId);
+
+								// Если в живых ещё как минимум 2 разные команды — игра продолжается
+								if (aliveTeams.Count > 1)
+									return false;
+							}
+						}
+
+						if (aliveTeams.Count == 1)
+						{
+							foreach (int id in aliveTeams)
+							{
+								MultiModePlugin.WinningTeamId = id;
+							}
+							Coroutines.Instance.CoEndGameStart(true, GM.FFA);
+						}
+						else
+						{
+							// Все погибли одновременно — явной победившей команды нет
+							MultiModePlugin.WinningTeamId = -1;
+							Coroutines.Instance.CoEndGameStart(true, GM.FFA);
+						}
+						return false;
+					}
+					else
+					{
+						// Классический FFA (каждый сам за себя)
+						int alivePlayers = 0;
+
+						foreach (PlayerControl player in PlayerControl.AllPlayerControls)
+						{
+							if (player != null && player.Data != null && !player.Data.Disconnected && !player.Data.IsDead)
+							{
+								alivePlayers++;
+
+								if (alivePlayers > 1)
+									return false;
+							}
+						}
+
+						if (alivePlayers <= 1)
+						{
+							Coroutines.Instance.CoEndGameStart(true, GM.FFA);
+						}
+						return false;
+					}
+				}
+
+				if (GameModeTab == 10)
 				{
 					int alivePlayers = 0;
 
@@ -2920,10 +3307,9 @@ namespace MMPuL
 					}
 					if (alivePlayers <= 1)
 					{
-						if (GameModeTab == 7) Coroutines.Instance.CoEndGameStart(true, GM.FFA);
-						else if (GameModeTab == 10) Coroutines.Instance.CoEndGameStart(true, GM.Hitman, 2f);
-						return false;
+						Coroutines.Instance.CoEndGameStart(true, GM.Hitman, 2f);
 					}
+					return false;
 				}
 				return true;
 			}
@@ -2939,7 +3325,68 @@ namespace MMPuL
 				{
 					return false;     // Пропускаем оригинальный метод
 				}
-				if (GameModeTab == 7 || GameModeTab == 10)
+				if (GameModeTab == 7)
+				{
+					if (IsTeamFFAActive)
+					{
+						HashSet<int> aliveTeams = new HashSet<int>();
+
+						foreach (PlayerControl player in PlayerControl.AllPlayerControls)
+						{
+							if (player == null || player.Data == null || player.Data.Disconnected || player.Data.IsDead)
+								continue;
+
+							if (playerTeams.TryGetValue(player.PlayerId, out int teamId))
+							{
+								aliveTeams.Add(teamId);
+
+								// Если в живых ещё как минимум 2 разные команды — игра продолжается
+								if (aliveTeams.Count > 1)
+									return false;
+							}
+						}
+
+						if (aliveTeams.Count == 1)
+						{
+							foreach (int id in aliveTeams)
+							{
+								MultiModePlugin.WinningTeamId = id;
+							}
+							Coroutines.Instance.CoEndGameStart(true, GM.FFA);
+						}
+						else
+						{
+							// Все погибли одновременно — явной победившей команды нет
+							MultiModePlugin.WinningTeamId = -1;
+							Coroutines.Instance.CoEndGameStart(true, GM.FFA);
+						}
+						return false;
+					}
+					else
+					{
+						// Классический FFA (каждый сам за себя)
+						int alivePlayers = 0;
+
+						foreach (PlayerControl player in PlayerControl.AllPlayerControls)
+						{
+							if (player != null && player.Data != null && !player.Data.Disconnected && !player.Data.IsDead)
+							{
+								alivePlayers++;
+
+								if (alivePlayers > 1)
+									return false;
+							}
+						}
+
+						if (alivePlayers <= 1)
+						{
+							Coroutines.Instance.CoEndGameStart(true, GM.FFA);
+						}
+						return false;
+					}
+				}
+
+				if (GameModeTab == 10)
 				{
 					int alivePlayers = 0;
 
@@ -2955,10 +3402,9 @@ namespace MMPuL
 					}
 					if (alivePlayers <= 1)
 					{
-						if (GameModeTab == 7) Coroutines.Instance.CoEndGameStart(true, GM.FFA);
-						else if (GameModeTab == 10) Coroutines.Instance.CoEndGameStart(true, GM.Hitman, 2f);
-						return false;
+						Coroutines.Instance.CoEndGameStart(true, GM.Hitman, 2f);
 					}
+					return false;
 				}
 				return true;
 			}
@@ -3143,12 +3589,8 @@ namespace MMPuL
 
 				switch (args[0].ToLowerInvariant())
 				{
-					case ".цвет":
-					case ".colour":
-					case ".color":
-					case "/цвет":
-					case "/colour":
-					case "/color":
+					case ".цвет": case ".ц": case ".colour": case ".color": case ".c":
+					case "/цвет": case "/ц": case "/colour": case "/color": case "/c":
 						if (args.Length < 2) return;
 						if (!LobbyBehaviour.Instance) return;
 						if (!ColorHelper.TryGetColor(args[1], out byte colorId)) return;
@@ -3158,11 +3600,11 @@ namespace MMPuL
 						UnityEngine.Debug.Log($"[MMPuL] {sourcePlayer.Data.PlayerName} новый цвет {colorId}");
 						break;
 
-					case "/larp":
+					/* case "/larp":
 						if (sourcePlayer != PlayerControl.LocalPlayer) return;
 						System.Random random = new System.Random();
 						PlayerControl.LocalPlayer.RpcSendChat($"⚠Офигеть ✓ вы ☞ ларп ♼ на ☀ {(int)(Math.Pow(random.NextDouble(), 2) * 1001)}% ★ ЭТО ☂ ПРОСТО ✂ БЕЗУМИЕ!!! 〄");
-						break;
+						break; */
 				}
 			}
 		}
@@ -3182,7 +3624,7 @@ namespace MMPuL
 					case ".помощь": case ".хелп": case ".help": case "/помощь": case "/хелп": case "/help":
 						__instance.freeChatField.textArea.Clear();
 						__instance.timeSinceLastMessage = 0f;
-						__instance.AddChat(PlayerControl.LocalPlayer, "<size=2.5><#F00>ЭТО СООБЩЕНИЕ ВИДИТЕ ТОЛЬКО ВЫ</size>\n\n<#A63BFF>/help - список всех команд (команда доступна только вам)\n\n/color {цвет} - окрасит вас в выбранный цвет\n\n/larp = показывает процент того на сколько вы ларп (доступно только вам)");
+						__instance.AddChat(PlayerControl.LocalPlayer, "<size=2.5><#F00>ЭТО СООБЩЕНИЕ ВИДИТЕ ТОЛЬКО ВЫ</size>\n\n<#A63BFF>/help - список всех команд (команда доступна только вам)\n\n/color {цвет} - окрасит вас в выбранный цвет");
 						return false;
 				}
 				return true;
@@ -3474,20 +3916,35 @@ namespace MMPuL
 			if (gm == MultiModePlugin.GM.FFA)
 			{
 				BatchedMessage batch = new BatchedMessage();
-				foreach(PlayerControl player in PlayerControl.AllPlayerControls)
+				foreach (PlayerControl player in PlayerControl.AllPlayerControls)
 				{
 					if (player == null || player.Data == null) continue;
-					
-					if (!player.Data.IsDead) {
+
+					bool isWinner = false;
+					if (MultiModePlugin.IsTeamFFAActive && MultiModePlugin.WinningTeamId != -1)
+					{
+						// В Team FFA победители — игроки выигравшей команды
+						isWinner = MultiModePlugin.playerTeams.TryGetValue(player.PlayerId, out int tId) && tId == MultiModePlugin.WinningTeamId;
+					}
+					else
+					{
+						// В обычном FFA победитель — выживший игрок
+						isWinner = !player.Data.IsDead;
+					}
+
+					if (isWinner)
+					{
 						batch.QueueSetRole(player, RoleTypes.ImpostorGhost, true);
 						impP += $"\t{player.Data.PlayerName}{MultiModePlugin.KillsSuffix(player.PlayerId)}\n";
 					}
-					else {
+					else
+					{
 						batch.QueueSetRole(player, RoleTypes.CrewmateGhost, true);
 						crwP += $"\t{player.Data.PlayerName}{MultiModePlugin.KillsSuffix(player.PlayerId)}\n";
 					}
 				}
 				batch.FinishBatch();
+				MultiModePlugin.WinningTeamId = -1;
 			}
 			if (gm == MultiModePlugin.GM.CNR)
 			{
@@ -3792,25 +4249,93 @@ namespace MMPuL
 		}
 		private IEnumerator CoFFAMode()
 		{
-			foreach(PlayerControl player in PlayerControl.AllPlayerControls)
+			if (MultiModePlugin.IsTeamFFAActive)
 			{
-				BatchedMessage batch = new BatchedMessage(player.Data.ClientId);
-
-				batch.QueueSetRole(player, RoleTypes.Impostor, false);
-				UnityEngine.Debug.Log($"[MMPuL] {player.Data.PlayerName} назачен предателем для {player.Data.PlayerName}");
-				foreach(PlayerControl p in PlayerControl.AllPlayerControls)
+				// Собираем и перемешиваем список игроков для случайного распределения по командам
+				List<PlayerControl> allPlayers = new List<PlayerControl>();
+				foreach (PlayerControl p in PlayerControl.AllPlayerControls)
 				{
-					if (p == player) continue;
-					batch.QueueSetRole(p, RoleTypes.Crewmate, false);
-					UnityEngine.Debug.Log($"[MMPuL] {p.Data.PlayerName} назначен мирным для {player.Data.PlayerName}");
+					if (p != null && p.Data != null && !p.Data.Disconnected)
+					{
+						allPlayers.Add(p);
+					}
 				}
-				batch.FinishBatch();
 
-				yield return Effects.Wait(0.05f);
+				// Перемешивание Фишера — Йетса
+				for (int i = allPlayers.Count - 1; i > 0; i--)
+				{
+					int j = UnityEngine.Random.Range(0, i + 1);
+					(allPlayers[i], allPlayers[j]) = (allPlayers[j], allPlayers[i]);
+				}
+
+				// Получаем распределение (замените selectedTeamsCount на вашу переменную настроек)
+				var (a, b, strTeams, teamDistribution) = MultiModePlugin.GetTeamDistribution(MultiModePlugin.selectedTeamsFFA, allPlayers.Count);
+				UnityEngine.Debug.Log($"[MMPuL] Запуск Team FFA. Распределение: {strTeams}");
+
+				// Привязываем каждого игрока к ID его команды
+				MultiModePlugin.playerTeams.Clear();
+				int currentIndex = 0;
+
+				for (int teamId = 0; teamId < teamDistribution.Length; teamId++)
+				{
+					int countInTeam = teamDistribution[teamId];
+					for (int k = 0; k < countInTeam; k++)
+					{
+						if (currentIndex < allPlayers.Count)
+						{
+							MultiModePlugin.playerTeams[allPlayers[currentIndex].PlayerId] = teamId;
+							currentIndex++;
+						}
+					}
+				}
+
+				// Отправляем пакеты ролей: союзники видят друг друга предателями, врагов — мирными
+				foreach (PlayerControl player in allPlayers)
+				{
+					int myTeam = MultiModePlugin.playerTeams[player.PlayerId];
+					BatchedMessage batch = new BatchedMessage(player.Data.ClientId);
+
+					foreach (PlayerControl target in allPlayers)
+					{
+						bool isTeammate = MultiModePlugin.playerTeams[target.PlayerId] == myTeam;
+						RoleTypes roleToAssign = isTeammate ? RoleTypes.Impostor : RoleTypes.Crewmate;
+
+						batch.QueueSetRole(target, roleToAssign, false);
+						UnityEngine.Debug.Log($"[MMPuL] {target.Data.PlayerName} (Команда {MultiModePlugin.playerTeams[target.PlayerId] + 1}) назначен {roleToAssign} для {player.Data.PlayerName}");
+					}
+
+					batch.FinishBatch();
+					yield return Effects.Wait(0.05f);
+				}
 			}
-			
+			else
+			{
+				// Классический FFA: каждый видит себя предателем, а других мирными
+				foreach (PlayerControl player in PlayerControl.AllPlayerControls)
+				{
+					BatchedMessage batch = new BatchedMessage(player.Data.ClientId);
+
+					batch.QueueSetRole(player, RoleTypes.Impostor, false);
+					UnityEngine.Debug.Log($"[MMPuL] {player.Data.PlayerName} назначен предателем для {player.Data.PlayerName}");
+
+					foreach (PlayerControl p in PlayerControl.AllPlayerControls)
+					{
+						if (p == player) continue;
+						batch.QueueSetRole(p, RoleTypes.Crewmate, false);
+						UnityEngine.Debug.Log($"[MMPuL] {p.Data.PlayerName} назначен мирным для {player.Data.PlayerName}");
+					}
+
+					batch.FinishBatch();
+					yield return Effects.Wait(0.05f);
+				}
+			}
+
+			// Заставляем сервер думать, что все предатели (работает для обоих режимов)
 			BatchedMessage batch1 = new BatchedMessage();
-			foreach(PlayerControl player in PlayerControl.AllPlayerControls) batch1.QueueSetRole(player, RoleTypes.Impostor, false);
+			foreach (PlayerControl player in PlayerControl.AllPlayerControls)
+			{
+				batch1.QueueSetRole(player, RoleTypes.Impostor, false);
+			}
 			batch1.FinishBatch();
 		}
 		
@@ -4269,33 +4794,79 @@ namespace MMPuL
 			else UnityEngine.Debug.Log("[MMPuL] Никто не выжил.");
 			Coroutines.Instance.CoEndGameStart(true, MultiModePlugin.GM.RoomRush);
 		}
+	
+		// я точно не спиздил это из EHR
+		public void RpcVersion()
+		{
+			StartCoroutine(Version().WrapToIl2Cpp());
+		}
+		private IEnumerator Version()
+		{
+			UnityEngine.Debug.Log("[MMPuL] RpcVersion");
+			yield return null;
+			while (PlayerControl.LocalPlayer == null) yield return null;
+			
+			var version = MultiModePlugin.PackVersion(MultiModePlugin.mmpulverHueLast, MultiModePlugin.mmpulverX, MultiModePlugin.mmpulverY, MultiModePlugin.mmpulverZ);
+			
+			MessageWriter writer = AmongUsClient.Instance.StartRpcImmediately(PlayerControl.LocalPlayer.NetId, 111, SendOption.Reliable);
+			writer.Write(version);
+			AmongUsClient.Instance.FinishRpcImmediately(writer);
+			
+			MultiModePlugin.playerVersions.TryAdd(PlayerControl.LocalPlayer.PlayerId, version);
+		}
+		
+		public void RpcGM()
+		{
+			StartCoroutine(GM().WrapToIl2Cpp());
+		}
+		private IEnumerator GM()
+		{
+			UnityEngine.Debug.Log("[MMPuL] RpcGM");
+			if (PlayerControl.LocalPlayer == null) yield break;
+			
+			MessageWriter writer = AmongUsClient.Instance.StartRpcImmediately(PlayerControl.LocalPlayer.NetId, 112, SendOption.Reliable);
+			writer.Write(MultiModePlugin.GameModeTab);
+			AmongUsClient.Instance.FinishRpcImmediately(writer);
+		}
 	}
 	public class BatchedMessage
 	{
 		public MessageWriter writer;
-		public bool forAll;
+		public readonly int targetClientId;
+		public bool skipLocalHandling = false;
 		public BatchedMessage(int targetClientId = -1)
 		{
 			writer = MessageWriter.Get(SendOption.Reliable);
-
+			this.targetClientId = targetClientId;
 			if(targetClientId == -1)
 			{
-				forAll = true;
 				writer.StartMessage(InnerNet.Tags.GameData);
 				writer.Write(AmongUsClient.Instance.GameId);
 			}
 			else
 			{
-				forAll = false;
 				writer.StartMessage(InnerNet.Tags.GameDataTo);
 				writer.Write(AmongUsClient.Instance.GameId);
 				writer.WritePacked(targetClientId);
 			}
 		}
+		private bool IsGlobal
+		{
+			get { return !skipLocalHandling && targetClientId == (int)-1; }
+		}
+
+		private bool AmTarget
+		{
+			get { return !skipLocalHandling && targetClientId == AmongUsClient.Instance.ClientId; }
+		}
 
 		public void QueueSetRole(PlayerControl source, RoleTypes role, bool canOverride = false)
 		{
-			source.StartCoroutine(source.CoSetRole(role, canOverride));
+			if(IsGlobal || AmTarget)
+			{
+				source.StartCoroutine(source.CoSetRole(role, canOverride));
+				if(AmTarget) return;
+			}
 
 			writer.StartMessage((byte)GameDataTypes.RpcFlag);
 			writer.WritePacked(source.NetId);
@@ -4329,7 +4900,11 @@ namespace MMPuL
 		
 		public void QueueSetColor(PlayerControl source, byte color)
 		{
-			if (forAll) source.SetColor(color);
+			if(IsGlobal || AmTarget)
+			{
+				source.SetColor(color);
+				if(AmTarget) return;
+			}
 			
 			writer.StartMessage((byte)GameDataTypes.RpcFlag);
 			writer.WritePacked(source.NetId);
@@ -4346,16 +4921,6 @@ namespace MMPuL
 			writer.WritePacked(source.NetId);
 			writer.Write((byte)RpcCalls.SendChat);
 			writer.Write(text);
-			writer.EndMessage();
-		}
-		
-		public void QueueProtectPlayer(PlayerControl source, PlayerControl target, int colorId)
-		{
-			writer.StartMessage((byte)GameDataTypes.RpcFlag);
-			writer.WritePacked(source.NetId);
-			writer.Write((byte)RpcCalls.ProtectPlayer);
-			writer.WriteNetObject(target);
-			writer.Write(colorId);
 			writer.EndMessage();
 		}
 		
@@ -4424,7 +4989,7 @@ namespace MMPuL
 				);
 
 				FolderPath = Path.GetFullPath(
-					Path.Combine(modDirectory, "..", "..", "MMPuL")
+					Path.Combine(modDirectory, "..", "config", "MMPuL")
 				);
 
 				FilePath = Path.Combine(FolderPath, "MMPuL.txt");
