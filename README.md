@@ -96,7 +96,7 @@
 
 > 💬 Правила любого режима можно отправить в чат одной кнопкой из меню, а текст правил можно изменить в конфиге.
 
-<details open>
+<details>
 <summary><b>🧟 Зомби</b></summary>
 
 <br>
@@ -109,7 +109,7 @@
 
 </details>
 
-<details open>
+<details>
 <summary><b>🥔 Горячая Картошка</b></summary>
 
 <br>
@@ -122,7 +122,7 @@
 
 </details>
 
-<details open>
+<details>
 <summary><b>❄️ Заморозки</b></summary>
 
 <br>
@@ -137,7 +137,7 @@
 
 </details>
 
-<details open>
+<details>
 <summary><b>🚦 Светофор</b></summary>
 
 <br>
@@ -149,7 +149,7 @@
 
 </details>
 
-<details open>
+<details>
 <summary><b>🔪 FFA (Все против всех)</b></summary>
 
 <br>
@@ -161,7 +161,7 @@
 
 </details>
 
-<details open>
+<details>
 <summary><b>🚓 Копы и Преступники</b></summary>
 
 <br>
@@ -175,8 +175,8 @@
 
 </details>
 
-<details open>
-<summary><b>🏎️ Забег На Скорость</b> <sup>🆕</sup></summary>
+<details>
+<summary><b>🏎️ Забег На Скорость</b></summary>
 
 <br>
 
@@ -187,16 +187,12 @@
 - После каждого раунда выбирается новая комната, отличная от предыдущей;
 - **Побеждает** последний выживший игрок.
 
-| Настройка | Диапазон |
-|:--|:--:|
-| Время на то, чтобы добежать до комнаты | `10` – `45` сек |
-
 > Режим поддерживает карты: The Skeld, Dleks, Mira HQ, Polus, Airship и Fungle.
 
 </details>
 
-<details open>
-<summary><b>🎯 Хитман</b> <sup>🆕</sup></summary>
+<details>
+<summary><b>🎯 Хитман</b></summary>
 
 <br>
 
@@ -205,10 +201,6 @@
 - Убейте свою цель, чтобы **получить её цель**;
 - Убьёте не того игрока, и вы умрёте (случайная жертва тоже выбывает);
 - **Побеждает** последний выживший игрок. Если время вышло, побеждают все выжившие.
-
-| Настройка | Диапазон |
-|:--|:--:|
-| Длительность матча | `60` – `300` сек (шаг `10`) |
 
 </details>
 
@@ -234,6 +226,12 @@
 ---
 
 ## ❓ Как установить мод?
+
+Для `Andriod`:
+
+1. Гайд и apk файл есть в [тгк @hostmods](https://t.me/hostmods).
+
+Для `PC`:
 
 1. Скачайте загрузчик модов **BepInEx 6.0.0**:
    - Для **Itch**: [Скачать](https://builds.bepinex.dev/projects/bepinex_be/735/BepInEx-Unity.IL2CPP-win-x86-6.0.0-be.735%2B5fef357.zip)
